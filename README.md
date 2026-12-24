@@ -6,7 +6,7 @@
 
 ## 🚀 ¿Qué es y para qué sirve?
 Rahab actúa como un panel de control maestro para el manejo del tiempo en las reuniones. Sus características principales son:
-* **Sincronización automática:** Extrae la información y los tiempos de las asignaciones directamente desde www.jw.org de la semana actual.
+* **Sincronización automática y manual:** Extrae la información y los tiempos de las asignaciones directamente desde www.jw.org de la semana actual, e incluye un botón **Actualizar** para volver a descargarlas si falla la conexión al abrir la aplicación.
 * **Gestión flexible de tiempos:** Permite añadir, editar, eliminar y reordenar asignaciones (mediante botones) tanto automáticas como manuales.
 * **Proyección en múltiples pantallas:** Envía de forma automática el cronómetro a pantalla completa en la pantalla extendida seleccionada.
 * **Alertas visuales:** El reloj cambia de color dinámicamente a medida que se agota el tiempo (aviso en amarillo al faltar 1 minuto y en rojo al excederse).

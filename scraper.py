@@ -2,6 +2,9 @@ import requests
 from bs4 import BeautifulSoup
 import re
 from datetime import datetime, timedelta
+from urllib.parse import urljoin
+
+REQUEST_TIMEOUT = 10
 
 def get_meeting_data():
     """
@@ -18,7 +21,7 @@ def get_meeting_data():
         monday = now - timedelta(days=now.weekday())
 
         # 1. Connect to the main page
-        response = requests.get(base_url, headers=headers)
+        response = requests.get(base_url, headers=headers, timeout=REQUEST_TIMEOUT)
         if response.status_code != 200:
             return None
             
@@ -29,26 +32,30 @@ def get_meeting_data():
         current_workbook_link = None
         for link in soup.find_all('a', href=True):
             if current_month_workbook in link['href']:
-                current_workbook_link = "https://www.jw.org" + link['href']
+                current_workbook_link = urljoin("https://www.jw.org", link['href'])
                 break
 
         if not current_workbook_link:
             current_workbook_link = base_url
 
-        workbook_response = requests.get(current_workbook_link, headers=headers)
+        workbook_response = requests.get(current_workbook_link, headers=headers, timeout=REQUEST_TIMEOUT)
+        if workbook_response.status_code != 200:
+            return None
         workbook_soup = BeautifulSoup(workbook_response.text, 'html.parser')
 
         week_link = None
         week_workbook_name = get_weekly_range_storage_name(monday)
         for link in workbook_soup.find_all('a', href=True):
             if week_workbook_name in link['href']:
-                week_link = "https://www.jw.org" + link['href']
+                week_link = urljoin("https://www.jw.org", link['href'])
                 break
         
         if not week_link:
             return None
 
-        week_workbook_response = requests.get(week_link, headers=headers)
+        week_workbook_response = requests.get(week_link, headers=headers, timeout=REQUEST_TIMEOUT)
+        if week_workbook_response.status_code != 200:
+            return None
         week_soup = BeautifulSoup(week_workbook_response.text, 'html.parser')
 
         assignments = []

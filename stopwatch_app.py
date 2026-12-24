@@ -16,7 +16,11 @@ from scraper import get_meeting_data
 FONT_FAMILY = "Helvetica, Arial, sans-serif"
 
 class ScraperThread(QThread):
-    data_fetched = pyqtSignal(list, bool)
+    data_fetched = pyqtSignal(list, bool, bool, bool)
+
+    def __init__(self, is_manual=False):
+        super().__init__()
+        self.is_manual = is_manual
 
     def run(self):
         today = datetime.now().weekday()
@@ -26,10 +30,11 @@ class ScraperThread(QThread):
                 {"title": "Discurso Público", "duration_mins": 30},
                 {"title": "Estudio de la Atalaya", "duration_mins": 60}
             ]
-            self.data_fetched.emit(data, True)
+            self.data_fetched.emit(data, True, True, self.is_manual)
         else:
             data = get_meeting_data()
-            self.data_fetched.emit(data or [], False)
+            success = bool(data)
+            self.data_fetched.emit(data or [], False, success, self.is_manual)
 
 class DisplayWindow(QWidget):
     def __init__(self):
@@ -187,40 +192,105 @@ class StopwatchApp(QWidget):
         self.load_config()
 
         self.assignments = []
+        self.scraper_thread = None
         self.init_ui()
         self.refresh_table()
 
-        self.scraper_thread = ScraperThread()
-        self.scraper_thread.data_fetched.connect(self.on_data_fetched)
-        self.scraper_thread.start()
+        self.start_fetch_assignments(is_manual=False)
 
         if len(QApplication.screens()) > 1:
             QTimer.singleShot(500, self.open_second_screen)
 
-    def on_data_fetched(self, raw_data, is_weekend):
+    def start_fetch_assignments(self, is_manual=False):
+        if self.scraper_thread and self.scraper_thread.isRunning():
+            return
+
+        self.btn_refresh.setEnabled(False)
+        self.btn_refresh.setText("⏳ Actualizando...")
+        self.sync_status_label.setText("Conectando con jw.org...")
+        self.sync_status_label.setStyleSheet("font-size: 11px; color: #666666;")
+
+        self.scraper_thread = ScraperThread(is_manual=is_manual)
+        self.scraper_thread.data_fetched.connect(self.on_data_fetched)
+        self.scraper_thread.start()
+
+    def refresh_assignments(self):
+        if self.is_running:
+            QMessageBox.warning(
+                self,
+                "Cronómetro en marcha",
+                "Detén el cronómetro antes de actualizar las asignaciones."
+            )
+            return
+
+        if any(a.get("actual_seconds", 0.0) > 0 for a in self.assignments):
+            reply = QMessageBox.question(
+                self,
+                "Actualizar asignaciones",
+                "Ya hay tiempos registrados en la tabla. Si vuelves a descargar las asignaciones, se reemplazarán las actuales.\n\n¿Deseas continuar?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        self.start_fetch_assignments(is_manual=True)
+
+    def on_data_fetched(self, raw_data, is_weekend, success, is_manual):
+        self.btn_refresh.setEnabled(True)
+        self.btn_refresh.setText("↻ Actualizar")
+
+        if is_manual and not success:
+            self.sync_status_label.setText("No se pudo conectar con jw.org. Se mantienen las asignaciones actuales.")
+            self.sync_status_label.setStyleSheet("font-size: 11px; color: #D9534F;")
+            QMessageBox.warning(
+                self,
+                "Error de conexión",
+                "No se pudieron descargar las asignaciones desde jw.org.\n\nComprueba tu conexión a internet y vuelve a intentarlo."
+            )
+            return
+
+        items = list(raw_data)
         if not is_weekend:
-            if not raw_data:
-                raw_data = [
+            if not success:
+                items = [
                     {"title": "Tesoros de la Biblia", "duration_mins": 10},
                     {"title": "Perlas escondidas", "duration_mins": 10},
                     {"title": "Lectura de la Biblia", "duration_mins": 4}
                 ]
             
-            raw_data.insert(0, {"title": "Palabras de introducción", "duration_mins": 1})
-            raw_data.append({"title": "Palabras de conclusión", "duration_mins": 3})
+            items.insert(0, {"title": "Palabras de introducción", "duration_mins": 1})
+            items.append({"title": "Palabras de conclusión", "duration_mins": 3})
 
-        for item in raw_data:
-            self.assignments.append({
+        self.assignments = [
+            {
                 "title": item["title"],
                 "duration_mins": int(float(item.get("duration_mins", 0))),
-                "actual_seconds": 0.0  
-            })
+                "actual_seconds": 0.0
+            }
+            for item in items
+        ]
             
         self.refresh_table()
         if self.assignments:
             self.table.selectRow(0)
+            self.on_assignment_selected()
+
+        if is_weekend:
+            self.sync_status_label.setText("Reunión de fin de semana cargada.")
+            self.sync_status_label.setStyleSheet("font-size: 11px; color: #2E7D32;")
+        elif success:
+            now_str = datetime.now().strftime("%H:%M:%S")
+            self.sync_status_label.setText(f"Sincronizado con jw.org ({now_str}).")
+            self.sync_status_label.setStyleSheet("font-size: 11px; color: #2E7D32;")
+        else:
+            self.sync_status_label.setText("Sin conexión con jw.org (usando valores por defecto). Pulsa Actualizar para reintentar.")
+            self.sync_status_label.setStyleSheet("font-size: 11px; color: #D97706;")
 
     def closeEvent(self, event):
+        if self.scraper_thread and self.scraper_thread.isRunning():
+            self.scraper_thread.quit()
+            self.scraper_thread.wait(1000)
         if self.display_window and self.display_window.isVisible():
             self.display_window.close()
         event.accept()
@@ -283,7 +353,19 @@ class StopwatchApp(QWidget):
         content_layout = QHBoxLayout()
         
         left_panel = QVBoxLayout()
-        left_panel.addWidget(QLabel("<b>Asignaciones de la Reunión:</b>"))
+        assignments_header = QHBoxLayout()
+        assignments_header.addWidget(QLabel("<b>Asignaciones de la Reunión:</b>"))
+        assignments_header.addStretch()
+
+        self.btn_refresh = QPushButton("↻ Actualizar")
+        self.btn_refresh.setToolTip("Volver a descargar las asignaciones de la semana desde jw.org")
+        self.btn_refresh.clicked.connect(self.refresh_assignments)
+        assignments_header.addWidget(self.btn_refresh)
+        left_panel.addLayout(assignments_header)
+
+        self.sync_status_label = QLabel("")
+        self.sync_status_label.setStyleSheet("font-size: 11px; color: #666666;")
+        left_panel.addWidget(self.sync_status_label)
         
         self.table = QTableWidget(0, 3)
         self.table.setHorizontalHeaderLabels(["Asignación", "Previsto", "Real"])
