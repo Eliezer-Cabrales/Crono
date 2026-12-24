@@ -7,6 +7,8 @@
 ## 🚀 ¿Qué es y para qué sirve?
 Rahab actúa como un panel de control maestro para el manejo del tiempo en las reuniones. Sus características principales son:
 * **Sincronización automática y manual:** Extrae la información y los tiempos de las asignaciones directamente desde www.jw.org de la semana actual, e incluye un botón **Actualizar** para volver a descargarlas si falla la conexión al abrir la aplicación.
+* **Ajuste del tiempo transcurrido:** Permite establecer manualmente minutos y segundos ya transcurridos (botón **Ajustar tiempo** o doble clic en la columna *Real*) para iniciar o continuar contando desde ese punto si se olvidó pulsar *Iniciar* a tiempo.
+* **Actualización automática desde GitHub:** Al iniciar comprueba si existe una versión nueva en este repositorio (`version.json` o GitHub Releases) y pregunta si deseas descargarla y aplicarla con verificación de integridad SHA-256.
 * **Gestión flexible de tiempos:** Permite añadir, editar, eliminar y reordenar asignaciones (mediante botones) tanto automáticas como manuales.
 * **Proyección en múltiples pantallas:** Envía de forma automática el cronómetro a pantalla completa en la pantalla extendida seleccionada.
 * **Alertas visuales:** El reloj cambia de color dinámicamente a medida que se agota el tiempo (aviso en amarillo al faltar 1 minuto y en rojo al excederse).
@@ -31,10 +33,10 @@ Si bien en el repositorio está disponible una versión precompilada, proveemos 
 
 1. Asegúrese de tener instalado **Python** en tu sistema.
 2. Abra Powershell/CMD en el directorio del proyecto e instale las librerías necesarias ejecutando:
-   `python -m pip install requests beautifulsoup4 PyQt6 pyinstaller`
-3. Compile la aplicación ejecutando el comando de empaquetado:
-   `python -m PyInstaller --noconsole --onefile --icon="rahab_icon.ico" main.py`
-4. Encontrarás tu archivo ejecutable `rahab.exe` listo para usar dentro de la carpeta `dist`.
+   `python -m pip install -r requirements.txt`
+3. Compile la aplicación y genere `version.json` automáticamente ejecutando:
+   `python build_release.py 2.1.0 "Notas de la versión"`
+4. El ejecutable `rahab.exe` y `version.json` quedarán listos en el directorio raíz para subir al repositorio.
 
 ---
 

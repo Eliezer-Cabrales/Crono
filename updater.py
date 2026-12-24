@@ -1,0 +1,306 @@
+"""Comprobación y descarga segura de actualizaciones desde GitHub."""
+
+import hashlib
+import hmac
+import os
+import re
+import subprocess
+import tempfile
+from urllib.parse import urlparse
+
+import requests
+
+from version import APP_VERSION, REPO_NAME, REPO_OWNER, REPO_URL
+
+CHECK_TIMEOUT = 8
+DOWNLOAD_TIMEOUT = 30
+MIN_EXE_BYTES = 100 * 1024
+MAX_EXE_BYTES = 200 * 1024 * 1024
+
+ALLOWED_UPDATE_HOSTS = frozenset({
+    "github.com",
+    "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "api.github.com",
+})
+
+USER_AGENT = f"Rahab/{APP_VERSION} (+{REPO_URL})"
+
+
+def parse_version(version_str: str) -> tuple[int, ...]:
+    """Convierte una cadena semver como 'v2.1.0' en una tupla de enteros."""
+    if not isinstance(version_str, str):
+        return (0,)
+    cleaned = version_str.strip().lstrip("vV")
+    parts = re.findall(r"\d+", cleaned)
+    if not parts:
+        return (0,)
+    return tuple(int(p) for p in parts[:4])
+
+
+def is_newer_version(remote_version: str, current_version: str = APP_VERSION) -> bool:
+    """Devuelve True si remote_version es estrictamente mayor que current_version."""
+    remote = list(parse_version(remote_version))
+    current = list(parse_version(current_version))
+    max_len = max(len(remote), len(current))
+    remote.extend([0] * (max_len - len(remote)))
+    current.extend([0] * (max_len - len(current)))
+    return tuple(remote) > tuple(current)
+
+
+def is_allowed_update_url(url: str) -> bool:
+    """Valida que la URL de actualización sea HTTPS y pertenezca al repo de GitHub."""
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+
+    if parsed.scheme != "https":
+        return False
+
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_UPDATE_HOSTS:
+        return False
+
+    expected_prefix = f"/{REPO_OWNER}/{REPO_NAME}/".lower()
+    if host in ("github.com", "raw.githubusercontent.com"):
+        if not parsed.path.lower().startswith(expected_prefix):
+            return False
+
+    return True
+
+
+def _extract_sha256_from_text(text: str) -> str | None:
+    if not isinstance(text, str):
+        return None
+    match = re.search(r"sha256[:\s]+([0-9a-fA-F]{64})", text)
+    return match.group(1).lower() if match else None
+
+
+def _check_version_json(headers: dict) -> dict | None:
+    url = f"https://raw.githubusercontent.com/{REPO_OWNER}/{REPO_NAME}/main/version.json"
+    try:
+        resp = requests.get(url, headers=headers, timeout=CHECK_TIMEOUT)
+        if resp.status_code != 200 or not is_allowed_update_url(resp.url):
+            return None
+        data = resp.json()
+        if not isinstance(data, dict):
+            return None
+        version = str(data.get("version", "")).strip()
+        if not version:
+            return None
+        sha256 = data.get("sha256")
+        if isinstance(sha256, str):
+            sha256 = sha256.strip().lower()
+            if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+                sha256 = None
+        else:
+            sha256 = None
+        return {
+            "version": version.lstrip("vV"),
+            "notes": str(data.get("notes", "")).strip(),
+            "download_url": f"https://raw.githubusercontent.com/{REPO_OWNER}/{REPO_NAME}/main/rahab.exe",
+            "sha256": sha256,
+            "html_url": REPO_URL,
+            "source": "main",
+        }
+    except Exception:
+        return None
+
+
+def _check_github_release(headers: dict) -> dict | None:
+    url = f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/latest"
+    try:
+        resp = requests.get(url, headers=headers, timeout=CHECK_TIMEOUT)
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        if not isinstance(data, dict):
+            return None
+        tag = str(data.get("tag_name", "")).strip()
+        if not tag:
+            return None
+
+        download_url = None
+        for asset in data.get("assets", []) or []:
+            name = str(asset.get("name", "")).lower()
+            candidate = str(asset.get("browser_download_url", ""))
+            if name.endswith(".exe") and is_allowed_update_url(candidate):
+                download_url = candidate
+                break
+
+        if not download_url:
+            download_url = f"https://raw.githubusercontent.com/{REPO_OWNER}/{REPO_NAME}/main/rahab.exe"
+
+        notes = str(data.get("body") or data.get("name") or "").strip()
+        html_url = str(data.get("html_url") or REPO_URL)
+        if not is_allowed_update_url(html_url):
+            html_url = REPO_URL
+
+        return {
+            "version": tag.lstrip("vV"),
+            "notes": notes,
+            "download_url": download_url,
+            "sha256": _extract_sha256_from_text(notes),
+            "html_url": html_url,
+            "source": "release",
+        }
+    except Exception:
+        return None
+
+
+def check_for_updates(current_version: str = APP_VERSION) -> dict | None:
+    """
+    Comprueba si existe una versión más reciente en el repositorio de GitHub
+    (soporta tanto GitHub Releases como version.json en la rama main).
+    """
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/vnd.github+json",
+    }
+
+    release_info = _check_github_release(headers)
+    main_info = _check_version_json(headers)
+
+    best = None
+    if release_info and main_info:
+        if is_newer_version(main_info["version"], release_info["version"]):
+            best = main_info
+        else:
+            best = release_info
+            if not best.get("sha256") and parse_version(main_info["version"]) == parse_version(best["version"]):
+                best["sha256"] = main_info.get("sha256")
+    else:
+        best = release_info or main_info
+
+    if best and is_newer_version(best["version"], current_version):
+        return best
+    return None
+
+
+def compute_sha256(file_path: str) -> str:
+    """Calcula el hash SHA-256 en hexadecimal de un archivo."""
+    hasher = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def download_update(
+    download_url: str,
+    dest_path: str,
+    expected_sha256: str | None = None,
+    progress_callback=None,
+) -> str:
+    """
+    Descarga el nuevo ejecutable verificando host HTTPS, tamaño, cabecera PE ('MZ')
+    y opcionalmente el hash SHA-256.
+    """
+    if not is_allowed_update_url(download_url):
+        raise ValueError("URL de descarga no permitida.")
+
+    headers = {"User-Agent": USER_AGENT}
+    hasher = hashlib.sha256()
+    downloaded = 0
+    first_bytes = b""
+
+    try:
+        with requests.get(download_url, headers=headers, stream=True, timeout=DOWNLOAD_TIMEOUT) as resp:
+            if resp.status_code != 200:
+                raise ValueError(f"Error HTTP {resp.status_code} al descargar la actualización.")
+            if not is_allowed_update_url(resp.url):
+                raise ValueError("Redirección a un dominio no autorizado.")
+
+            total_size = int(resp.headers.get("Content-Length") or 0)
+            if total_size > MAX_EXE_BYTES:
+                raise ValueError("El archivo de actualización excede el tamaño máximo permitido.")
+
+            with open(dest_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    if len(first_bytes) < 2:
+                        first_bytes += chunk[: 2 - len(first_bytes)]
+                    downloaded += len(chunk)
+                    if downloaded > MAX_EXE_BYTES:
+                        raise ValueError("El archivo descargado excede el tamaño máximo permitido.")
+                    hasher.update(chunk)
+                    f.write(chunk)
+                    if progress_callback:
+                        progress_callback(downloaded, total_size)
+
+        if downloaded < MIN_EXE_BYTES or first_bytes != b"MZ":
+            raise ValueError("El archivo descargado no es un ejecutable de Windows válido.")
+
+        actual_sha256 = hasher.hexdigest().lower()
+        if expected_sha256 and not hmac.compare_digest(actual_sha256, expected_sha256.lower()):
+            raise ValueError("La verificación de integridad (SHA-256) ha fallado.")
+
+        return dest_path
+    except Exception:
+        if os.path.exists(dest_path):
+            try:
+                os.remove(dest_path)
+            except OSError:
+                pass
+        raise
+
+
+def launch_windows_updater(new_exe_path: str, target_exe_path: str, parent_pid: int) -> None:
+    """
+    Lanza un script PowerShell temporal que espera a que Rahab se cierre,
+    reemplaza el ejecutable y vuelve a abrir la nueva versión.
+    """
+    ps_script = """param(
+    [int]$ParentPid,
+    [string]$NewExe,
+    [string]$TargetExe
+)
+$deadline = (Get-Date).AddSeconds(30)
+while ((Get-Process -Id $ParentPid -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {
+    Start-Sleep -Milliseconds 300
+}
+for ($i = 0; $i -lt 15; $i++) {
+    try {
+        Move-Item -LiteralPath $NewExe -Destination $TargetExe -Force -ErrorAction Stop
+        break
+    } catch {
+        Start-Sleep -Milliseconds 500
+    }
+}
+if (Test-Path -LiteralPath $TargetExe) {
+    Start-Process -FilePath $TargetExe
+}
+Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+"""
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        suffix=".ps1",
+        prefix="rahab_update_",
+        encoding="utf-8",
+        delete=False,
+    ) as tmp:
+        tmp.write(ps_script)
+        script_path = tmp.name
+
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    subprocess.Popen(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            script_path,
+            "-ParentPid",
+            str(int(parent_pid)),
+            "-NewExe",
+            os.path.abspath(new_exe_path),
+            "-TargetExe",
+            os.path.abspath(target_exe_path),
+        ],
+        creationflags=creation_flags,
+        close_fds=True,
+    )

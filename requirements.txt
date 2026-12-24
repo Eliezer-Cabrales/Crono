@@ -1,0 +1,6 @@
+requests>=2.34.2
+urllib3>=2.8.1
+certifi>=2026.11.20
+beautifulsoup4>=4.15.0
+PyQt6>=6.11.0
+pyinstaller>=6.21.0
