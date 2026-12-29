@@ -296,6 +296,11 @@ for ($i = 0; $i -lt 30; $i++) {
     }
 }
 if (Test-Path -LiteralPath $TargetExe) {
+    # Limpiar variables heredadas del bootloader de PyInstaller para que el nuevo EXE
+    # extraiga su propio _MEI temporal y no intente cargar python313.dll del proceso anterior.
+    $env:PYINSTALLER_RESET_ENVIRONMENT = "1"
+    Remove-Item Env:_MEIPASS2 -ErrorAction SilentlyContinue
+    Get-ChildItem Env:_PYI_* -ErrorAction SilentlyContinue | Remove-Item -ErrorAction SilentlyContinue
     $workDir = Split-Path -LiteralPath $TargetExe -Parent
     Start-Process -FilePath $TargetExe -WorkingDirectory $workDir
 }
@@ -310,6 +315,17 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
     ) as tmp:
         tmp.write(ps_script)
         script_path = tmp.name
+
+    clean_env = os.environ.copy()
+    clean_env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    for key in list(clean_env.keys()):
+        upper = key.upper()
+        if upper == "_MEIPASS2" or upper.startswith("_PYI_"):
+            clean_env.pop(key, None)
+    if "PATH" in clean_env:
+        clean_env["PATH"] = os.pathsep.join(
+            p for p in clean_env["PATH"].split(os.pathsep) if "_MEI" not in p
+        )
 
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     subprocess.Popen(
@@ -327,6 +343,7 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
             "-TargetExe",
             os.path.abspath(target_exe_path),
         ],
+        env=clean_env,
         creationflags=creation_flags,
         close_fds=True,
     )

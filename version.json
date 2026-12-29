@@ -1,5 +1,5 @@
 {
-  "version": "2.2.0",
-  "notes": "Conexión segura con Baruc (participantes, modalidad Presencial/Zoom y botón de refresco en vivo), corrección del scraper en semanas de cambio de año y mejoras del auto-actualizador",
-  "sha256": "b9a117b0aed62bd824e3286d6dc64a7084c03e2b9e51f9f8d9d60ddcda6f5fcc"
+  "version": "2.2.1",
+  "notes": "Corrección al relanzar tras actualizar (limpieza de variables de PyInstaller)",
+  "sha256": "3cbe1047e61d08e70fc1c553c05a91b3cdf47f5fa90613eb6bf34c853f9a67d1"
 }
