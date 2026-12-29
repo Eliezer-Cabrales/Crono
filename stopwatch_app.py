@@ -9,24 +9,53 @@ from PyQt6.QtWidgets import (
     QPushButton, QTableWidget, QTableWidgetItem,
     QHeaderView, QGroupBox, QLineEdit, QDialog,
     QRadioButton, QComboBox, QMessageBox, QAbstractItemView,
-    QApplication, QSpinBox, QProgressDialog
+    QApplication, QSpinBox, QProgressDialog, QCheckBox
 )
 from PyQt6.QtCore import QTimer, Qt, QThread, pyqtSignal, QTime
-from PyQt6.QtGui import QIcon
+from PyQt6.QtGui import QIcon, QColor, QBrush, QFont
 
+from baruc_client import (
+    BarucError,
+    build_assignments_from_baruc,
+    clean_token,
+    enrich_assignments_with_baruc,
+    fetch_baruc_schedule,
+    normalize_baruc_domain,
+    protect_token,
+    unprotect_token,
+)
 from scraper import get_meeting_data
-from updater import check_for_updates, download_update, launch_windows_updater
+from updater import check_for_updates_with_status, download_update, launch_windows_updater
 from version import APP_VERSION, REPO_URL
 
 FONT_FAMILY = "Helvetica, Arial, sans-serif"
 
 
-class ScraperThread(QThread):
-    data_fetched = pyqtSignal(list, bool, bool, bool)
+def _resource_path(filename: str) -> str:
+    """Resuelve recursos empaquetados tanto desde código fuente como desde PyInstaller."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    candidate = os.path.join(base, filename)
+    if os.path.exists(candidate):
+        return candidate
+    return filename
 
-    def __init__(self, is_manual=False):
+
+class ScraperThread(QThread):
+    # (jw_data, is_weekend, jw_success, is_manual, baruc_data_or_none, baruc_error_msg)
+    data_fetched = pyqtSignal(list, bool, bool, bool, object, str)
+
+    def __init__(
+        self,
+        is_manual: bool = False,
+        baruc_enabled: bool = False,
+        baruc_domain: str = "",
+        baruc_token_dpapi: str = "",
+    ):
         super().__init__()
         self.is_manual = is_manual
+        self.baruc_enabled = baruc_enabled
+        self.baruc_domain = baruc_domain
+        self.baruc_token_dpapi = baruc_token_dpapi
 
     def run(self):
         today = datetime.now().weekday()
@@ -36,23 +65,71 @@ class ScraperThread(QThread):
                 {"title": "Discurso Público", "duration_mins": 30},
                 {"title": "Estudio de la Atalaya", "duration_mins": 60}
             ]
-            self.data_fetched.emit(data, True, True, self.is_manual)
-        else:
-            data = get_meeting_data()
-            success = bool(data)
-            self.data_fetched.emit(data or [], False, success, self.is_manual)
+            self.data_fetched.emit(data, True, True, self.is_manual, None, "")
+            return
+
+        jw_data = get_meeting_data()
+        jw_success = bool(jw_data)
+
+        baruc_data = None
+        baruc_error = ""
+        if self.baruc_enabled:
+            if not self.baruc_domain:
+                baruc_error = "Falta configurar el dominio de Baruc en Ajustes."
+            else:
+                token = unprotect_token(self.baruc_token_dpapi)
+                if not token:
+                    baruc_error = "No se pudo leer el token de Baruc. Vuelve a guardarlo en Ajustes."
+                else:
+                    try:
+                        baruc_data = fetch_baruc_schedule(self.baruc_domain, token)
+                    except BarucError as e:
+                        baruc_error = str(e)
+                    except Exception:
+                        baruc_error = "Error inesperado al consultar Baruc."
+
+        self.data_fetched.emit(jw_data or [], False, jw_success, self.is_manual, baruc_data, baruc_error)
+
+
+class BarucFetchThread(QThread):
+    """Consulta Baruc en segundo plano (para probar conexión o enriquecer la tabla actual)."""
+
+    finished_ok = pyqtSignal(dict)
+    failed = pyqtSignal(str)
+
+    def __init__(self, domain: str, plain_token: str | None = None, protected_token: str = ""):
+        super().__init__()
+        self.domain = domain
+        self._plain_token = plain_token
+        self._protected_token = protected_token
+
+    def run(self):
+        try:
+            token = clean_token(self._plain_token) if self._plain_token else unprotect_token(self._protected_token)
+            if not token:
+                self.failed.emit("No hay un token de Baruc configurado.")
+                return
+            data = fetch_baruc_schedule(self.domain, token)
+            self.finished_ok.emit(data)
+        except BarucError as e:
+            self.failed.emit(str(e))
+        except Exception:
+            self.failed.emit("No se pudo completar la conexión con Baruc.")
+        finally:
+            self._plain_token = None
 
 
 class UpdateCheckThread(QThread):
-    update_checked = pyqtSignal(object, bool)
+    # (update_info_or_none, is_manual, reached_server)
+    update_checked = pyqtSignal(object, bool, bool)
 
     def __init__(self, is_manual=False):
         super().__init__()
         self.is_manual = is_manual
 
     def run(self):
-        info = check_for_updates(APP_VERSION)
-        self.update_checked.emit(info, self.is_manual)
+        info, reached = check_for_updates_with_status(APP_VERSION)
+        self.update_checked.emit(info, self.is_manual, reached)
 
 
 class UpdateDownloadThread(QThread):
@@ -139,10 +216,19 @@ class DisplayWindow(QWidget):
 
 
 class AddEditDialog(QDialog):
-    def __init__(self, parent=None, title="", duration=5):
+    def __init__(
+        self,
+        parent=None,
+        title="",
+        duration=5,
+        baruc_enabled=False,
+        assignee="",
+        modality="",
+    ):
         super().__init__(parent)
         self.setWindowTitle("Asignación")
-        self.setFixedSize(320, 165)
+        self.baruc_enabled = baruc_enabled
+        self.setMinimumWidth(340)
 
         layout = QVBoxLayout()
 
@@ -162,6 +248,25 @@ class AddEditDialog(QDialog):
         self.duration_input.setValue(initial_dur)
         layout.addWidget(self.duration_input)
 
+        self.assignee_input = None
+        self.modality_combo = None
+        if self.baruc_enabled:
+            layout.addWidget(QLabel("Participante(s):"))
+            self.assignee_input = QLineEdit(assignee)
+            self.assignee_input.setMaxLength(150)
+            self.assignee_input.setPlaceholderText("Opcional (ej. Nombre / Ayudante)")
+            layout.addWidget(self.assignee_input)
+
+            layout.addWidget(QLabel("Modalidad:"))
+            self.modality_combo = QComboBox()
+            self.modality_combo.addItem("Sin especificar", "")
+            self.modality_combo.addItem("Presencial", "presencial")
+            self.modality_combo.addItem("Zoom", "zoom")
+            norm_mod = (modality or "").strip().lower()
+            idx = self.modality_combo.findData(norm_mod)
+            self.modality_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            layout.addWidget(self.modality_combo)
+
         btn = QPushButton("Guardar")
         btn.clicked.connect(self.accept)
         layout.addWidget(btn)
@@ -169,7 +274,13 @@ class AddEditDialog(QDialog):
         self.setLayout(layout)
 
     def get_data(self):
-        return self.title_input.text().strip(), self.duration_input.value()
+        title = self.title_input.text().strip()
+        duration = self.duration_input.value()
+        if self.baruc_enabled and self.assignee_input is not None and self.modality_combo is not None:
+            assignee = self.assignee_input.text().strip()
+            modality = str(self.modality_combo.currentData() or "")
+            return title, duration, assignee, modality
+        return title, duration, None, None
 
 
 class EditTimeDialog(QDialog):
@@ -266,31 +377,50 @@ class EditTimeDialog(QDialog):
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, parent, current_mode, current_target_idx):
+    def __init__(
+        self,
+        parent,
+        current_mode: str,
+        current_target_idx: int,
+        baruc_enabled: bool = False,
+        baruc_domain: str = "",
+        baruc_token_dpapi: str = "",
+    ):
         super().__init__(parent)
         self.setWindowTitle("Ajustes de Configuración")
-        self.setFixedSize(420, 300)
+        self.setMinimumWidth(480)
 
         self.mode = current_mode
         self.target_idx = current_target_idx
 
+        self.baruc_enabled = baruc_enabled
+        self.baruc_domain = baruc_domain
+        self._existing_token_dpapi = baruc_token_dpapi
+        self.has_existing_token = bool(baruc_token_dpapi)
+        self._clear_token_requested = False
+        self.token_changed = False
+        self.new_token_dpapi = baruc_token_dpapi
+        self._test_thread: BarucFetchThread | None = None
+
         layout = QVBoxLayout()
 
-        layout.addWidget(QLabel("<b>Modo del Cronómetro:</b>"))
+        # --- Modo del cronómetro ---
+        mode_group = QGroupBox("Modo del Cronómetro")
+        mode_layout = QVBoxLayout()
         self.radio_reg = QRadioButton("Cuenta Regresiva (A cero)")
         self.radio_prog = QRadioButton("Cuenta Progresiva (Hacia arriba)")
-
         if current_mode == "Regresiva":
             self.radio_reg.setChecked(True)
         else:
             self.radio_prog.setChecked(True)
+        mode_layout.addWidget(self.radio_reg)
+        mode_layout.addWidget(self.radio_prog)
+        mode_group.setLayout(mode_layout)
+        layout.addWidget(mode_group)
 
-        layout.addWidget(self.radio_reg)
-        layout.addWidget(self.radio_prog)
-
-        layout.addSpacing(15)
-        layout.addWidget(QLabel("<b>Escritorio / Pantalla de Proyección:</b>"))
-
+        # --- Pantalla de proyección ---
+        screen_group = QGroupBox("Escritorio / Pantalla de Proyección")
+        screen_layout = QVBoxLayout()
         self.combo = QComboBox()
         screens = QApplication.screens()
         for i, screen in enumerate(screens):
@@ -301,10 +431,71 @@ class SettingsDialog(QDialog):
             self.combo.setCurrentIndex(current_target_idx)
         elif screens:
             self.combo.setCurrentIndex(len(screens) - 1)
+        screen_layout.addWidget(self.combo)
+        screen_group.setLayout(screen_layout)
+        layout.addWidget(screen_group)
 
-        layout.addWidget(self.combo)
+        # --- Conexión con Baruc ---
+        baruc_group = QGroupBox("Conexión con Baruc (Tablón de anuncios)")
+        baruc_layout = QVBoxLayout()
 
-        layout.addSpacing(15)
+        self.chk_baruc = QCheckBox("Activar conexión con Baruc (mostrar participantes y modalidad)")
+        self.chk_baruc.setChecked(baruc_enabled)
+        self.chk_baruc.toggled.connect(self._update_baruc_fields_state)
+        baruc_layout.addWidget(self.chk_baruc)
+
+        domain_row = QHBoxLayout()
+        domain_lbl = QLabel("Dominio:")
+        domain_lbl.setMinimumWidth(65)
+        self.baruc_domain_input = QLineEdit(baruc_domain)
+        self.baruc_domain_input.setMaxLength(253)
+        self.baruc_domain_input.setPlaceholderText("ej. chiclanalevante.com")
+        domain_row.addWidget(domain_lbl)
+        domain_row.addWidget(self.baruc_domain_input)
+        baruc_layout.addLayout(domain_row)
+
+        domain_hint = QLabel("Solo el dominio, sin https:// (la conexión se realiza siempre sobre HTTPS).")
+        domain_hint.setStyleSheet("font-size: 11px; color: #666666;")
+        domain_hint.setWordWrap(True)
+        baruc_layout.addWidget(domain_hint)
+
+        token_row = QHBoxLayout()
+        token_lbl = QLabel("Token:")
+        token_lbl.setMinimumWidth(65)
+        self.baruc_token_input = QLineEdit()
+        self.baruc_token_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.baruc_token_input.setMaxLength(512)
+        token_row.addWidget(token_lbl)
+        token_row.addWidget(self.baruc_token_input)
+        baruc_layout.addLayout(token_row)
+
+        token_status_row = QHBoxLayout()
+        self.baruc_token_status = QLabel()
+        self.baruc_token_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.btn_clear_token = QPushButton("Borrar token")
+        self.btn_clear_token.clicked.connect(self._request_clear_token)
+        token_status_row.addWidget(self.baruc_token_status)
+        token_status_row.addStretch()
+        token_status_row.addWidget(self.btn_clear_token)
+        baruc_layout.addLayout(token_status_row)
+
+        test_row = QHBoxLayout()
+        self.btn_test_baruc = QPushButton("Probar conexión")
+        self.btn_test_baruc.clicked.connect(self._test_baruc_connection)
+        test_row.addWidget(self.btn_test_baruc)
+        test_row.addStretch()
+        baruc_layout.addLayout(test_row)
+
+        self.baruc_test_status = QLabel("")
+        self.baruc_test_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.baruc_test_status.setWordWrap(True)
+        self.baruc_test_status.setStyleSheet("font-size: 11px; color: #666666;")
+        baruc_layout.addWidget(self.baruc_test_status)
+
+        baruc_group.setLayout(baruc_layout)
+        layout.addWidget(baruc_group)
+
+        # --- Versión y actualizaciones ---
         version_row = QHBoxLayout()
         version_lbl = QLabel(f"Versión instalada: v{APP_VERSION}")
         version_lbl.setTextFormat(Qt.TextFormat.PlainText)
@@ -317,16 +508,171 @@ class SettingsDialog(QDialog):
             version_row.addWidget(btn_check_update)
         layout.addLayout(version_row)
 
-        layout.addStretch()
-        btn = QPushButton("Guardar y Cerrar")
-        btn.clicked.connect(self.save_and_close)
-        layout.addWidget(btn)
+        # --- Botones inferiores ---
+        actions_row = QHBoxLayout()
+        btn_save = QPushButton("Guardar y Cerrar")
+        btn_save.setDefault(True)
+        btn_save.clicked.connect(self.save_and_close)
+        btn_cancel = QPushButton("Cancelar")
+        btn_cancel.clicked.connect(self.reject)
+        actions_row.addWidget(btn_save)
+        actions_row.addWidget(btn_cancel)
+        layout.addLayout(actions_row)
 
         self.setLayout(layout)
+        self._refresh_token_status_ui()
+        self._update_baruc_fields_state(self.chk_baruc.isChecked())
+        self.adjustSize()
+
+    def _refresh_token_status_ui(self):
+        has_active_saved = self.has_existing_token and not self._clear_token_requested
+        if has_active_saved:
+            self.baruc_token_input.setPlaceholderText(
+                "Token guardado (escribe uno nuevo solo si deseas reemplazarlo)"
+            )
+            self.baruc_token_status.setText("🔒 Token guardado de forma segura (cifrado con Windows DPAPI)")
+            self.baruc_token_status.setStyleSheet("font-size: 11px; color: #2E7D32;")
+        elif self._clear_token_requested:
+            self.baruc_token_input.setPlaceholderText("Introduce un nuevo token (rahab_...)")
+            self.baruc_token_status.setText("El token actual se eliminará al guardar.")
+            self.baruc_token_status.setStyleSheet("font-size: 11px; color: #D97706;")
+        else:
+            self.baruc_token_input.setPlaceholderText("Introduce el token de Baruc (rahab_...)")
+            self.baruc_token_status.setText("Sin token configurado.")
+            self.baruc_token_status.setStyleSheet("font-size: 11px; color: #666666;")
+
+        self.btn_clear_token.setEnabled(has_active_saved)
+
+    def _update_baruc_fields_state(self, enabled: bool):
+        self.baruc_domain_input.setEnabled(enabled)
+        self.baruc_token_input.setEnabled(enabled)
+        self.btn_test_baruc.setEnabled(enabled)
+        has_active_saved = self.has_existing_token and not self._clear_token_requested
+        self.btn_clear_token.setEnabled(has_active_saved)
+
+    def _request_clear_token(self):
+        self._clear_token_requested = True
+        self.baruc_token_input.clear()
+        self.baruc_test_status.setText("")
+        self._refresh_token_status_ui()
+
+    def _stop_test_thread(self):
+        if self._test_thread and self._test_thread.isRunning():
+            self._test_thread.quit()
+            self._test_thread.wait(1500)
+
+    def _test_baruc_connection(self):
+        if self._test_thread and self._test_thread.isRunning():
+            return
+
+        try:
+            domain = normalize_baruc_domain(self.baruc_domain_input.text())
+        except ValueError as e:
+            self.baruc_test_status.setText(str(e))
+            self.baruc_test_status.setStyleSheet("font-size: 11px; color: #D9534F;")
+            return
+
+        self.baruc_domain_input.setText(domain)
+
+        raw_new_token = clean_token(self.baruc_token_input.text())
+        protected_token = "" if (raw_new_token or self._clear_token_requested) else self._existing_token_dpapi
+
+        if not raw_new_token and not protected_token:
+            self.baruc_test_status.setText("Introduce un token para probar la conexión.")
+            self.baruc_test_status.setStyleSheet("font-size: 11px; color: #D9534F;")
+            return
+
+        self.btn_test_baruc.setEnabled(False)
+        self.baruc_test_status.setText(f"Probando conexión segura con https://{domain}/api/v1/rahab ...")
+        self.baruc_test_status.setStyleSheet("font-size: 11px; color: #666666;")
+
+        self._test_thread = BarucFetchThread(
+            domain=domain,
+            plain_token=raw_new_token or None,
+            protected_token=protected_token,
+        )
+        self._test_thread.finished_ok.connect(self._on_test_baruc_ok)
+        self._test_thread.failed.connect(self._on_test_baruc_failed)
+        self._test_thread.start()
+
+    def _on_test_baruc_ok(self, data: dict):
+        self.btn_test_baruc.setEnabled(self.chk_baruc.isChecked())
+        cong = str(data.get("congregation") or "Baruc").strip()
+        date_fmt = str(data.get("date_formatted") or data.get("week_start") or "").strip()
+        count = len(data.get("assignments") or [])
+        extra = f" ({date_fmt} · {count} asignaciones)" if date_fmt else f" ({count} asignaciones)"
+        self.baruc_test_status.setText(f"✓ Conexión correcta con {cong}{extra}.")
+        self.baruc_test_status.setStyleSheet("font-size: 11px; color: #2E7D32;")
+
+    def _on_test_baruc_failed(self, error_msg: str):
+        self.btn_test_baruc.setEnabled(self.chk_baruc.isChecked())
+        self.baruc_test_status.setText(f"✗ {error_msg}")
+        self.baruc_test_status.setStyleSheet("font-size: 11px; color: #D9534F;")
+
+    def reject(self):
+        self._stop_test_thread()
+        self.baruc_token_input.clear()
+        super().reject()
+
+    def closeEvent(self, event):
+        self._stop_test_thread()
+        self.baruc_token_input.clear()
+        super().closeEvent(event)
 
     def save_and_close(self):
+        self._stop_test_thread()
+
+        baruc_enabled = self.chk_baruc.isChecked()
+        raw_domain = self.baruc_domain_input.text().strip()
+        raw_new_token = clean_token(self.baruc_token_input.text())
+
+        normalized_domain = ""
+        if baruc_enabled:
+            try:
+                normalized_domain = normalize_baruc_domain(raw_domain)
+            except ValueError as e:
+                QMessageBox.warning(self, "Dominio de Baruc", str(e))
+                self.baruc_domain_input.setFocus()
+                return
+        elif raw_domain:
+            try:
+                normalized_domain = normalize_baruc_domain(raw_domain)
+            except ValueError:
+                normalized_domain = ""
+
+        has_token_after_save = bool(raw_new_token) or (
+            self.has_existing_token and not self._clear_token_requested
+        )
+        if baruc_enabled and not has_token_after_save:
+            QMessageBox.warning(
+                self,
+                "Token de Baruc requerido",
+                "Para activar la conexión con Baruc debes introducir el token de acceso.",
+            )
+            self.baruc_token_input.setFocus()
+            return
+
+        if raw_new_token:
+            try:
+                self.new_token_dpapi = protect_token(raw_new_token)
+                self.token_changed = True
+            except Exception as e:
+                QMessageBox.critical(
+                    self,
+                    "Error al proteger el token",
+                    f"No se pudo guardar el token de forma segura:\n{e}",
+                )
+                return
+            finally:
+                self.baruc_token_input.clear()
+        elif self._clear_token_requested:
+            self.new_token_dpapi = ""
+            self.token_changed = True
+
         self.mode = "Regresiva" if self.radio_reg.isChecked() else "Progresiva"
         self.target_idx = self.combo.currentIndex()
+        self.baruc_enabled = baruc_enabled
+        self.baruc_domain = normalized_domain
         self.accept()
 
 
@@ -334,13 +680,16 @@ class StopwatchApp(QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"Rahab v{APP_VERSION}")
-        self.setWindowIcon(QIcon("rahab_icon.ico"))
+        self.setWindowIcon(QIcon(_resource_path("rahab_icon.ico")))
         self.resize(780, 600)
 
         self.config_file = self._resolve_config_path()
 
         self.timer_mode = "Progresiva"
         self.target_monitor_idx = -1
+        self.baruc_enabled = False
+        self.baruc_domain = ""
+        self.baruc_token_dpapi = ""
 
         self.is_running = False
         self.is_msg_visible = False
@@ -356,17 +705,22 @@ class StopwatchApp(QWidget):
 
         self.load_config()
 
+        if self.baruc_enabled:
+            self.resize(980, 620)
+
         self.assignments = []
         self.scraper_thread = None
+        self.baruc_fetch_thread = None
         self.update_check_thread = None
         self.update_download_thread = None
         self.update_progress_dialog = None
+        self._startup_update_retried = False
 
         self.init_ui()
         self.refresh_table()
 
         self.start_fetch_assignments(is_manual=False)
-        self.check_updates(is_manual=False)
+        QTimer.singleShot(1200, lambda: self.check_updates(is_manual=False))
 
         if len(QApplication.screens()) > 1:
             QTimer.singleShot(500, self.open_second_screen)
@@ -377,18 +731,107 @@ class StopwatchApp(QWidget):
             return os.path.join(appdata, "Rahab", "rahab_config.json")
         return "rahab_config.json"
 
+    def _col_planned(self) -> int:
+        return 3 if self.baruc_enabled else 1
+
+    def _col_real(self) -> int:
+        return 4 if self.baruc_enabled else 2
+
+    def _configure_table_columns(self):
+        if self.baruc_enabled:
+            self.table.setColumnCount(5)
+            self.table.setHorizontalHeaderLabels(["Asignación", "Asignado", "Modalidad", "Previsto", "Real"])
+            header = self.table.horizontalHeader()
+            header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+            header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+            header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+            header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        else:
+            self.table.setColumnCount(3)
+            self.table.setHorizontalHeaderLabels(["Asignación", "Previsto", "Real"])
+            header = self.table.horizontalHeader()
+            header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+            header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+            header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+
     def start_fetch_assignments(self, is_manual=False):
         if self.scraper_thread and self.scraper_thread.isRunning():
             return
 
         self.btn_refresh.setEnabled(False)
         self.btn_refresh.setText("⏳ Actualizando...")
-        self.sync_status_label.setText("Conectando con jw.org...")
+        status_target = "jw.org y Baruc" if self.baruc_enabled else "jw.org"
+        self.sync_status_label.setText(f"Conectando con {status_target}...")
         self.sync_status_label.setStyleSheet("font-size: 11px; color: #666666;")
 
-        self.scraper_thread = ScraperThread(is_manual=is_manual)
+        self.scraper_thread = ScraperThread(
+            is_manual=is_manual,
+            baruc_enabled=self.baruc_enabled,
+            baruc_domain=self.baruc_domain,
+            baruc_token_dpapi=self.baruc_token_dpapi,
+        )
         self.scraper_thread.data_fetched.connect(self.on_data_fetched)
         self.scraper_thread.start()
+
+    def start_baruc_enrich_only(self, is_manual: bool = False):
+        """Enriquece en segundo plano las asignaciones actuales desde Baruc sin parar el cronómetro ni borrar tiempos."""
+        if not self.baruc_enabled:
+            return
+        if not self.baruc_domain or not self.baruc_token_dpapi:
+            if is_manual:
+                QMessageBox.warning(
+                    self,
+                    "Baruc sin configurar",
+                    "Configura el dominio y el token de Baruc en ⚙ Ajustes."
+                )
+            return
+        if self.baruc_fetch_thread and self.baruc_fetch_thread.isRunning():
+            return
+
+        self._baruc_enrich_is_manual = is_manual
+        self.btn_refresh_baruc.setEnabled(False)
+        self.btn_refresh_baruc.setText("⏳ Baruc...")
+        self.sync_status_label.setText("Actualizando participantes desde Baruc...")
+        self.sync_status_label.setStyleSheet("font-size: 11px; color: #666666;")
+
+        self.baruc_fetch_thread = BarucFetchThread(
+            domain=self.baruc_domain,
+            protected_token=self.baruc_token_dpapi,
+        )
+        self.baruc_fetch_thread.finished_ok.connect(self._on_baruc_enrich_ok)
+        self.baruc_fetch_thread.failed.connect(self._on_baruc_enrich_failed)
+        self.baruc_fetch_thread.start()
+
+    def _on_baruc_enrich_ok(self, baruc_data: dict):
+        self.btn_refresh_baruc.setEnabled(True)
+        self.btn_refresh_baruc.setText("↻ Baruc")
+        if not self.baruc_enabled:
+            return
+        selected_row = self.table.currentRow()
+        self.assignments = enrich_assignments_with_baruc(self.assignments, baruc_data)
+        self.refresh_table()
+        if 0 <= selected_row < len(self.assignments):
+            self.table.selectRow(selected_row)
+        cong = str(baruc_data.get("congregation") or "Baruc").strip()
+        visit_tag = " · Visita de circuito" if baruc_data.get("is_circuit_visit") else ""
+        now_str = datetime.now().strftime("%H:%M:%S")
+        self.sync_status_label.setText(f"Participantes actualizados desde Baruc — {cong}{visit_tag} ({now_str}).")
+        self.sync_status_label.setStyleSheet("font-size: 11px; color: #2E7D32;")
+
+    def _on_baruc_enrich_failed(self, error_msg: str):
+        self.btn_refresh_baruc.setEnabled(True)
+        self.btn_refresh_baruc.setText("↻ Baruc")
+        if not self.baruc_enabled:
+            return
+        self.sync_status_label.setText(f"Baruc: {error_msg}")
+        self.sync_status_label.setStyleSheet("font-size: 11px; color: #D97706;")
+        if getattr(self, "_baruc_enrich_is_manual", False):
+            QMessageBox.warning(
+                self,
+                "Error al consultar Baruc",
+                f"No se pudieron actualizar los participantes desde Baruc:\n\n{error_msg}"
+            )
 
     def refresh_assignments(self):
         if self.is_running:
@@ -412,23 +855,32 @@ class StopwatchApp(QWidget):
 
         self.start_fetch_assignments(is_manual=True)
 
-    def on_data_fetched(self, raw_data, is_weekend, success, is_manual):
+    def on_data_fetched(self, raw_data, is_weekend, success, is_manual, baruc_data, baruc_error):
         self.btn_refresh.setEnabled(True)
         self.btn_refresh.setText("↻ Actualizar")
 
-        if is_manual and not success:
-            self.sync_status_label.setText("No se pudo conectar con jw.org. Se mantienen las asignaciones actuales.")
-            self.sync_status_label.setStyleSheet("font-size: 11px; color: #D9534F;")
-            QMessageBox.warning(
-                self,
-                "Error de conexión",
-                "No se pudieron descargar las asignaciones desde jw.org.\n\nComprueba tu conexión a internet y vuelve a intentarlo."
-            )
-            return
-
+        used_baruc_fallback = False
         items = list(raw_data)
+
+        if not is_weekend and not success:
+            if self.baruc_enabled and isinstance(baruc_data, dict):
+                baruc_items = build_assignments_from_baruc(baruc_data)
+                if baruc_items:
+                    items = baruc_items
+                    used_baruc_fallback = True
+
+            if not used_baruc_fallback and is_manual:
+                self.sync_status_label.setText("No se pudo conectar con jw.org. Se mantienen las asignaciones actuales.")
+                self.sync_status_label.setStyleSheet("font-size: 11px; color: #D9534F;")
+                QMessageBox.warning(
+                    self,
+                    "Error de conexión",
+                    "No se pudieron descargar las asignaciones desde jw.org.\n\nComprueba tu conexión a internet y vuelve a intentarlo."
+                )
+                return
+
         if not is_weekend:
-            if not success:
+            if not success and not used_baruc_fallback:
                 items = [
                     {"title": "Tesoros de la Biblia", "duration_mins": 10},
                     {"title": "Perlas escondidas", "duration_mins": 10},
@@ -438,27 +890,56 @@ class StopwatchApp(QWidget):
             items.insert(0, {"title": "Palabras de introducción", "duration_mins": 1})
             items.append({"title": "Palabras de conclusión", "duration_mins": 3})
 
-        self.assignments = [
+        built_assignments = [
             {
                 "title": str(item["title"]),
                 "duration_mins": max(1, min(600, int(float(item.get("duration_mins", 1))))),
-                "actual_seconds": 0.0
+                "actual_seconds": 0.0,
+                "assignee": str(item.get("assignee") or ""),
+                "modality": str(item.get("modality") or ""),
+                "is_zoom": bool(item.get("is_zoom", False)),
+                "aux_assignee": str(item.get("aux_assignee") or ""),
+                "baruc_start_time": str(item.get("baruc_start_time") or ""),
             }
             for item in items
         ]
+
+        if not is_weekend and self.baruc_enabled and isinstance(baruc_data, dict):
+            built_assignments = enrich_assignments_with_baruc(built_assignments, baruc_data)
+
+        self.assignments = built_assignments
 
         self.refresh_table()
         if self.assignments:
             self.table.selectRow(0)
             self.on_assignment_selected()
 
+        now_str = datetime.now().strftime("%H:%M:%S")
         if is_weekend:
             self.sync_status_label.setText("Reunión de fin de semana cargada.")
             self.sync_status_label.setStyleSheet("font-size: 11px; color: #2E7D32;")
         elif success:
-            now_str = datetime.now().strftime("%H:%M:%S")
-            self.sync_status_label.setText(f"Sincronizado con jw.org ({now_str}).")
-            self.sync_status_label.setStyleSheet("font-size: 11px; color: #2E7D32;")
+            if self.baruc_enabled and isinstance(baruc_data, dict):
+                cong = str(baruc_data.get("congregation") or "Baruc").strip()
+                visit_tag = " · Visita de circuito" if baruc_data.get("is_circuit_visit") else ""
+                self.sync_status_label.setText(
+                    f"Sincronizado con jw.org y Baruc — {cong}{visit_tag} ({now_str})."
+                )
+                self.sync_status_label.setStyleSheet("font-size: 11px; color: #2E7D32;")
+            elif self.baruc_enabled and baruc_error:
+                self.sync_status_label.setText(
+                    f"Sincronizado con jw.org ({now_str}) · Baruc: {baruc_error}"
+                )
+                self.sync_status_label.setStyleSheet("font-size: 11px; color: #D97706;")
+            else:
+                self.sync_status_label.setText(f"Sincronizado con jw.org ({now_str}).")
+                self.sync_status_label.setStyleSheet("font-size: 11px; color: #2E7D32;")
+        elif used_baruc_fallback:
+            cong = str((baruc_data or {}).get("congregation") or "Baruc").strip()
+            self.sync_status_label.setText(
+                f"Sincronizado desde Baruc — {cong} (jw.org no disponible, {now_str})."
+            )
+            self.sync_status_label.setStyleSheet("font-size: 11px; color: #D97706;")
         else:
             self.sync_status_label.setText("Sin conexión con jw.org (usando valores por defecto). Pulsa Actualizar para reintentar.")
             self.sync_status_label.setStyleSheet("font-size: 11px; color: #D97706;")
@@ -471,19 +952,37 @@ class StopwatchApp(QWidget):
         self.update_check_thread.update_checked.connect(self.on_update_checked)
         self.update_check_thread.start()
 
-    def on_update_checked(self, update_info, is_manual):
+    def on_update_checked(self, update_info, is_manual, reached_server=True):
         if not update_info:
             if is_manual:
-                QMessageBox.information(
-                    self,
-                    "Actualizaciones",
-                    f"Ya tienes instalada la última versión disponible (v{APP_VERSION})."
+                if not reached_server:
+                    QMessageBox.warning(
+                        self,
+                        "Sin conexión",
+                        "No se pudo conectar con GitHub para comprobar si hay actualizaciones.\n\n"
+                        "Comprueba tu conexión a internet e inténtalo de nuevo."
+                    )
+                else:
+                    QMessageBox.information(
+                        self,
+                        "Actualizaciones",
+                        f"Ya tienes instalada la última versión disponible (v{APP_VERSION})."
+                    )
+            elif not reached_server and not self._startup_update_retried:
+                # Reintento silencioso por si el Wi-Fi del salón aún estaba conectando al arrancar
+                self._startup_update_retried = True
+                QTimer.singleShot(
+                    15000,
+                    lambda: (not self.is_running) and self.check_updates(is_manual=False),
                 )
             return
 
         new_ver = update_info.get("version", "")
         notes = update_info.get("notes", "")
         notes_block = f"\n\nNovedades:\n{notes}" if notes else ""
+
+        self.raise_()
+        self.activateWindow()
 
         reply = QMessageBox.question(
             self,
@@ -571,6 +1070,8 @@ class StopwatchApp(QWidget):
             )
             return
 
+        if self.display_window and self.display_window.isVisible():
+            self.display_window.close()
         QApplication.quit()
 
     def _on_update_download_failed(self, error_msg: str):
@@ -585,7 +1086,12 @@ class StopwatchApp(QWidget):
         )
 
     def closeEvent(self, event):
-        for thread in (self.scraper_thread, self.update_check_thread, self.update_download_thread):
+        for thread in (
+            self.scraper_thread,
+            self.baruc_fetch_thread,
+            self.update_check_thread,
+            self.update_download_thread,
+        ):
             if thread and thread.isRunning():
                 thread.quit()
                 thread.wait(1000)
@@ -610,6 +1116,18 @@ class StopwatchApp(QWidget):
                         idx = data.get("target_monitor_idx", -1)
                         if isinstance(idx, int) and not isinstance(idx, bool):
                             self.target_monitor_idx = idx
+                        enabled = data.get("baruc_enabled", False)
+                        if isinstance(enabled, bool):
+                            self.baruc_enabled = enabled
+                        raw_domain = data.get("baruc_domain", "")
+                        if isinstance(raw_domain, str) and raw_domain.strip():
+                            try:
+                                self.baruc_domain = normalize_baruc_domain(raw_domain)
+                            except ValueError:
+                                self.baruc_domain = ""
+                        token_dpapi = data.get("baruc_token_dpapi", "")
+                        if isinstance(token_dpapi, str) and token_dpapi.strip():
+                            self.baruc_token_dpapi = token_dpapi.strip()
                     break
                 except Exception:
                     pass
@@ -621,7 +1139,10 @@ class StopwatchApp(QWidget):
     def save_config(self):
         data = {
             "timer_mode": self.timer_mode,
-            "target_monitor_idx": self.target_monitor_idx
+            "target_monitor_idx": self.target_monitor_idx,
+            "baruc_enabled": self.baruc_enabled,
+            "baruc_domain": self.baruc_domain,
+            "baruc_token_dpapi": self.baruc_token_dpapi,
         }
         try:
             parent_dir = os.path.dirname(self.config_file)
@@ -669,8 +1190,16 @@ class StopwatchApp(QWidget):
         assignments_header.addWidget(QLabel("<b>Asignaciones de la Reunión:</b>"))
         assignments_header.addStretch()
 
+        self.btn_refresh_baruc = QPushButton("↻ Baruc")
+        self.btn_refresh_baruc.setToolTip(
+            "Actualizar solo participantes y modalidad (Presencial/Zoom) desde Baruc sin parar el cronómetro ni perder tiempos"
+        )
+        self.btn_refresh_baruc.clicked.connect(lambda: self.start_baruc_enrich_only(is_manual=True))
+        self.btn_refresh_baruc.setVisible(self.baruc_enabled)
+        assignments_header.addWidget(self.btn_refresh_baruc)
+
         self.btn_refresh = QPushButton("↻ Actualizar")
-        self.btn_refresh.setToolTip("Volver a descargar las asignaciones de la semana desde jw.org")
+        self.btn_refresh.setToolTip("Volver a descargar las asignaciones de la semana desde jw.org (y Baruc si está activado)")
         self.btn_refresh.clicked.connect(self.refresh_assignments)
         assignments_header.addWidget(self.btn_refresh)
         left_panel.addLayout(assignments_header)
@@ -680,9 +1209,8 @@ class StopwatchApp(QWidget):
         self.sync_status_label.setStyleSheet("font-size: 11px; color: #666666;")
         left_panel.addWidget(self.sync_status_label)
 
-        self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["Asignación", "Previsto", "Real"])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.table = QTableWidget(0, 5 if self.baruc_enabled else 3)
+        self._configure_table_columns()
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -770,16 +1298,79 @@ class StopwatchApp(QWidget):
         m, s = int(secs // 60), int(secs % 60)
         return f"{m:02d}:{s:02d}"
 
+    def _build_baruc_tooltip(self, item: dict) -> str:
+        parts = []
+        assignee = str(item.get("assignee") or "").strip()
+        if assignee:
+            parts.append(f"Sala Principal: {assignee}")
+        modality = str(item.get("modality") or "").strip().lower()
+        if modality == "zoom" or item.get("is_zoom"):
+            parts.append("Modalidad: Zoom")
+        elif modality == "presencial":
+            parts.append("Modalidad: Presencial")
+        aux = str(item.get("aux_assignee") or "").strip()
+        if aux:
+            parts.append(f"Sala Auxiliar: {aux}")
+        start_time = str(item.get("baruc_start_time") or "").strip()
+        if start_time:
+            parts.append(f"Hora prevista: {start_time}")
+        return "\n".join(parts)
+
     def refresh_table(self):
+        expected_cols = 5 if self.baruc_enabled else 3
         self.table.blockSignals(True)
+        if self.table.columnCount() != expected_cols:
+            self._configure_table_columns()
+
         self.table.setRowCount(len(self.assignments))
+        col_planned = self._col_planned()
+        col_real = self._col_real()
+
         for row, item in enumerate(self.assignments):
-            self.table.setItem(row, 0, QTableWidgetItem(item["title"]))
-            self.table.setItem(row, 1, QTableWidgetItem(f"{int(item['duration_mins'])} min"))
+            title_item = QTableWidgetItem(item["title"])
+            self.table.setItem(row, 0, title_item)
+
+            if self.baruc_enabled:
+                tooltip = self._build_baruc_tooltip(item)
+                if tooltip:
+                    title_item.setToolTip(tooltip)
+
+                assignee_text = str(item.get("assignee") or "").strip() or "—"
+                assignee_item = QTableWidgetItem(assignee_text)
+                if assignee_text == "—":
+                    assignee_item.setForeground(QBrush(QColor("#888888")))
+                if tooltip:
+                    assignee_item.setToolTip(tooltip)
+                self.table.setItem(row, 1, assignee_item)
+
+                modality = str(item.get("modality") or "").strip().lower()
+                is_zoom = bool(item.get("is_zoom", False)) or modality == "zoom"
+                if is_zoom:
+                    mod_item = QTableWidgetItem("Zoom")
+                    mod_font = QFont()
+                    mod_font.setBold(True)
+                    mod_item.setFont(mod_font)
+                    mod_item.setForeground(QBrush(QColor("#1565C0")))
+                    mod_item.setBackground(QBrush(QColor("#E3F2FD")))
+                elif modality == "presencial":
+                    mod_item = QTableWidgetItem("Presencial")
+                    mod_item.setForeground(QBrush(QColor("#2E7D32")))
+                    mod_item.setBackground(QBrush(QColor("#E8F5E9")))
+                else:
+                    mod_item = QTableWidgetItem("—")
+                    mod_item.setForeground(QBrush(QColor("#888888")))
+                mod_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if tooltip:
+                    mod_item.setToolTip(tooltip)
+                self.table.setItem(row, 2, mod_item)
+
+            planned_item = QTableWidgetItem(f"{int(item['duration_mins'])} min")
+            planned_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.table.setItem(row, col_planned, planned_item)
 
             item_actual = QTableWidgetItem(self._format_actual_time(item["actual_seconds"]))
             item_actual.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.table.setItem(row, 2, item_actual)
+            self.table.setItem(row, col_real, item_actual)
         self.table.blockSignals(False)
 
     def sync_timer_from_row(self, row: int):
@@ -802,7 +1393,7 @@ class StopwatchApp(QWidget):
     def on_table_double_clicked(self, row: int, column: int):
         if row < 0 or row >= len(self.assignments):
             return
-        if column == 2:
+        if column == self._col_real():
             self.edit_elapsed_time()
         elif not self.is_running:
             self.edit_slot()
@@ -830,7 +1421,7 @@ class StopwatchApp(QWidget):
             if self.is_running:
                 self.last_update_time = time.time()
 
-            item = self.table.item(row, 2)
+            item = self.table.item(row, self._col_real())
             if item:
                 item.setText(self._format_actual_time(new_seconds))
 
@@ -841,11 +1432,20 @@ class StopwatchApp(QWidget):
                 self.toggle()
 
     def add_slot(self):
-        dialog = AddEditDialog(self)
+        dialog = AddEditDialog(self, baruc_enabled=self.baruc_enabled)
         if dialog.exec():
-            title, dur = dialog.get_data()
+            title, dur, assignee, modality = dialog.get_data()
             if title and dur:
-                self.assignments.append({"title": title, "duration_mins": int(dur), "actual_seconds": 0.0})
+                self.assignments.append({
+                    "title": title,
+                    "duration_mins": int(dur),
+                    "actual_seconds": 0.0,
+                    "assignee": assignee or "",
+                    "modality": modality or "",
+                    "is_zoom": (modality or "").lower() == "zoom",
+                    "aux_assignee": "",
+                    "baruc_start_time": "",
+                })
                 self.refresh_table()
                 self.table.selectRow(len(self.assignments) - 1)
 
@@ -853,12 +1453,23 @@ class StopwatchApp(QWidget):
         row = self.table.currentRow()
         if row >= 0:
             task = self.assignments[row]
-            dialog = AddEditDialog(self, task["title"], int(task["duration_mins"]))
+            dialog = AddEditDialog(
+                self,
+                task["title"],
+                int(task["duration_mins"]),
+                baruc_enabled=self.baruc_enabled,
+                assignee=str(task.get("assignee") or ""),
+                modality=str(task.get("modality") or ""),
+            )
             if dialog.exec():
-                title, dur = dialog.get_data()
+                title, dur, assignee, modality = dialog.get_data()
                 if title and dur:
                     self.assignments[row]["title"] = title
                     self.assignments[row]["duration_mins"] = int(dur)
+                    if self.baruc_enabled:
+                        self.assignments[row]["assignee"] = assignee or ""
+                        self.assignments[row]["modality"] = modality or ""
+                        self.assignments[row]["is_zoom"] = (modality or "").lower() == "zoom"
                     self.refresh_table()
                     self.table.selectRow(row)
                     self.on_assignment_selected()
@@ -920,11 +1531,37 @@ class StopwatchApp(QWidget):
         webbrowser.open_new(REPO_URL)
 
     def open_settings(self):
-        dialog = SettingsDialog(self, self.timer_mode, self.target_monitor_idx)
+        prev_monitor = self.target_monitor_idx
+        prev_baruc_enabled = self.baruc_enabled
+        prev_baruc_domain = self.baruc_domain
+
+        dialog = SettingsDialog(
+            self,
+            self.timer_mode,
+            self.target_monitor_idx,
+            baruc_enabled=self.baruc_enabled,
+            baruc_domain=self.baruc_domain,
+            baruc_token_dpapi=self.baruc_token_dpapi,
+        )
         if dialog.exec():
             self.timer_mode = dialog.mode
             self.target_monitor_idx = dialog.target_idx
+            self.baruc_enabled = dialog.baruc_enabled
+            self.baruc_domain = dialog.baruc_domain
+            if dialog.token_changed:
+                self.baruc_token_dpapi = dialog.new_token_dpapi
+
             self.save_config()
+
+            self.btn_refresh_baruc.setVisible(self.baruc_enabled)
+
+            selected_row = self.table.currentRow()
+            if self.baruc_enabled and self.width() < 960:
+                self.resize(980, max(self.height(), 600))
+            self.refresh_table()
+            if 0 <= selected_row < len(self.assignments):
+                self.table.selectRow(selected_row)
+
             if not self.is_running:
                 row = self.table.currentRow()
                 if row >= 0:
@@ -934,9 +1571,27 @@ class StopwatchApp(QWidget):
             else:
                 self.update_interfaces()
 
-            if self.display_window and self.display_window.isVisible():
-                self.display_window.close()
-            self.open_second_screen()
+            if self.target_monitor_idx != prev_monitor:
+                if self.display_window and self.display_window.isVisible():
+                    self.display_window.close()
+                self.open_second_screen()
+            elif not (self.display_window and self.display_window.isVisible()) and len(QApplication.screens()) > 1:
+                self.open_second_screen()
+
+            baruc_config_changed = (
+                self.baruc_enabled != prev_baruc_enabled
+                or self.baruc_domain != prev_baruc_domain
+                or dialog.token_changed
+            )
+            if self.baruc_enabled and baruc_config_changed:
+                has_recorded_times = any(a.get("actual_seconds", 0.0) > 0 for a in self.assignments)
+                if self.is_running or has_recorded_times:
+                    self.start_baruc_enrich_only()
+                else:
+                    self.start_fetch_assignments(is_manual=False)
+            elif not self.baruc_enabled and prev_baruc_enabled:
+                self.sync_status_label.setText("Conexión con Baruc desactivada.")
+                self.sync_status_label.setStyleSheet("font-size: 11px; color: #666666;")
 
     def open_second_screen(self):
         if self.display_window and self.display_window.isVisible():
@@ -999,7 +1654,7 @@ class StopwatchApp(QWidget):
                 self.time_elapsed = existing_elapsed
                 self.time_left = self.total_duration - existing_elapsed
 
-                item = self.table.item(self.active_row_index, 2)
+                item = self.table.item(self.active_row_index, self._col_real())
                 if item:
                     item.setText(self._format_actual_time(existing_elapsed))
 
@@ -1028,7 +1683,7 @@ class StopwatchApp(QWidget):
         secs = self.assignments[self.active_row_index]["actual_seconds"]
         m, s = int(secs // 60), int(secs % 60)
 
-        item = self.table.item(self.active_row_index, 2)
+        item = self.table.item(self.active_row_index, self._col_real())
         if item:
             item.setText(f"{m:02d}:{s:02d}")
 

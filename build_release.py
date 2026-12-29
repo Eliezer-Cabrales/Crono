@@ -28,6 +28,50 @@ def update_version_py(new_version: str) -> None:
         f.write(updated)
 
 
+def write_windows_version_info(version_str: str, output_path: str = "version_info.txt") -> None:
+    """Genera metadatos PE de Windows para reducir falsos positivos y mostrar propiedades limpias."""
+    parts = [int(p) for p in re.findall(r"\d+", version_str)[:4]]
+    while len(parts) < 4:
+        parts.append(0)
+    ver_tuple = tuple(parts)
+    ver_dotted = ".".join(str(p) for p in parts)
+
+    content = f"""VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers={ver_tuple},
+    prodvers={ver_tuple},
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo(
+      [
+        StringTable(
+          '0C0A04B0',
+          [
+            StringStruct('CompanyName', 'Salón del Reino de Chiclana de la Frontera'),
+            StringStruct('FileDescription', 'Rahab - Cronómetro de Reuniones'),
+            StringStruct('FileVersion', '{ver_dotted}'),
+            StringStruct('InternalName', 'Rahab'),
+            StringStruct('OriginalFilename', 'rahab.exe'),
+            StringStruct('ProductName', 'Rahab'),
+            StringStruct('ProductVersion', '{version_str}')
+          ]
+        )
+      ]
+    ),
+    VarFileInfo([VarStruct('Translation', [0x0C0A, 1200])])
+  ]
+)
+"""
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(content)
+
+
 def main() -> None:
     version_str = sys.argv[1].lstrip("vV") if len(sys.argv) >= 2 else APP_VERSION
     notes = sys.argv[2] if len(sys.argv) >= 3 else f"Versión {version_str}"
@@ -37,12 +81,22 @@ def main() -> None:
         sys.exit(1)
 
     update_version_py(version_str)
+    version_info_path = "version_info.txt"
+    write_windows_version_info(version_str, version_info_path)
     print(f"Compilando Rahab v{version_str}...")
 
-    result = subprocess.run(
-        [sys.executable, "-m", "PyInstaller", "--clean", "--noconfirm", "main.spec"],
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "PyInstaller", "--clean", "--noconfirm", "main.spec"],
+            check=False,
+        )
+    finally:
+        if os.path.exists(version_info_path):
+            try:
+                os.remove(version_info_path)
+            except OSError:
+                pass
+
     if result.returncode != 0:
         print("Error al compilar con PyInstaller.")
         sys.exit(result.returncode)

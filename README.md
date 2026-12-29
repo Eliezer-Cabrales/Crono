@@ -6,7 +6,8 @@
 
 ## 🚀 ¿Qué es y para qué sirve?
 Rahab actúa como un panel de control maestro para el manejo del tiempo en las reuniones. Sus características principales son:
-* **Sincronización automática y manual:** Extrae la información y los tiempos de las asignaciones directamente desde www.jw.org de la semana actual, e incluye un botón **Actualizar** para volver a descargarlas si falla la conexión al abrir la aplicación.
+* **Sincronización automática y manual:** Extrae la información y los tiempos de las asignaciones directamente desde www.jw.org de la semana actual (incluyendo semanas que cruzan de mes o de año), e incluye un botón **Actualizar** para volver a descargarlas si falla la conexión al abrir la aplicación.
+* **Conexión opcional con Baruc:** Desde **⚙ Ajustes** puedes activar la integración con tu tablón de anuncios Baruc indicando únicamente el dominio (por ejemplo, `chiclanalevante.com`) y el token de acceso. El token se introduce oculto, nunca vuelve a mostrarse en pantalla y se almacena cifrado mediante **Windows DPAPI** (nunca en texto plano). Al activarlo, junto a cada asignación aparecen los participantes asignados, si la intervención es **Presencial** o por **Zoom**, y un botón **↻ Baruc** para refrescar cambios de última hora incluso con el cronómetro en marcha sin perder los tiempos registrados.
 * **Ajuste del tiempo transcurrido:** Permite establecer manualmente minutos y segundos ya transcurridos (botón **Ajustar tiempo** o doble clic en la columna *Real*) para iniciar o continuar contando desde ese punto si se olvidó pulsar *Iniciar* a tiempo.
 * **Actualización automática desde GitHub:** Al iniciar comprueba si existe una versión nueva en este repositorio (`version.json` o GitHub Releases) y pregunta si deseas descargarla y aplicarla con verificación de integridad SHA-256.
 * **Gestión flexible de tiempos:** Permite añadir, editar, eliminar y reordenar asignaciones (mediante botones) tanto automáticas como manuales.
@@ -35,7 +36,7 @@ Si bien en el repositorio está disponible una versión precompilada, proveemos 
 2. Abra Powershell/CMD en el directorio del proyecto e instale las librerías necesarias ejecutando:
    `python -m pip install -r requirements.txt`
 3. Compile la aplicación y genere `version.json` automáticamente ejecutando:
-   `python build_release.py 2.1.0 "Notas de la versión"`
+   `python build_release.py 2.2.0 "Notas de la versión"`
 4. El ejecutable `rahab.exe` y `version.json` quedarán listos en el directorio raíz para subir al repositorio.
 
 ---

@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 from urllib.parse import urlparse
 
 import requests
@@ -78,18 +79,19 @@ def _extract_sha256_from_text(text: str) -> str | None:
     return match.group(1).lower() if match else None
 
 
-def _check_version_json(headers: dict) -> dict | None:
-    url = f"https://raw.githubusercontent.com/{REPO_OWNER}/{REPO_NAME}/main/version.json"
+def _check_version_json(headers: dict) -> tuple[dict | None, bool]:
+    cache_bust = int(time.time())
+    url = f"https://raw.githubusercontent.com/{REPO_OWNER}/{REPO_NAME}/main/version.json?t={cache_bust}"
     try:
         resp = requests.get(url, headers=headers, timeout=CHECK_TIMEOUT)
         if resp.status_code != 200 or not is_allowed_update_url(resp.url):
-            return None
+            return None, False
         data = resp.json()
         if not isinstance(data, dict):
-            return None
+            return None, True
         version = str(data.get("version", "")).strip()
         if not version:
-            return None
+            return None, True
         sha256 = data.get("sha256")
         if isinstance(sha256, str):
             sha256 = sha256.strip().lower()
@@ -100,27 +102,29 @@ def _check_version_json(headers: dict) -> dict | None:
         return {
             "version": version.lstrip("vV"),
             "notes": str(data.get("notes", "")).strip(),
-            "download_url": f"https://raw.githubusercontent.com/{REPO_OWNER}/{REPO_NAME}/main/rahab.exe",
+            "download_url": f"https://raw.githubusercontent.com/{REPO_OWNER}/{REPO_NAME}/main/rahab.exe?t={cache_bust}",
             "sha256": sha256,
             "html_url": REPO_URL,
             "source": "main",
-        }
+        }, True
     except Exception:
-        return None
+        return None, False
 
 
-def _check_github_release(headers: dict) -> dict | None:
+def _check_github_release(headers: dict) -> tuple[dict | None, bool]:
     url = f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/latest"
     try:
         resp = requests.get(url, headers=headers, timeout=CHECK_TIMEOUT)
+        if resp.status_code == 404:
+            return None, True
         if resp.status_code != 200:
-            return None
+            return None, False
         data = resp.json()
         if not isinstance(data, dict):
-            return None
+            return None, True
         tag = str(data.get("tag_name", "")).strip()
         if not tag:
-            return None
+            return None, True
 
         download_url = None
         for asset in data.get("assets", []) or []:
@@ -131,7 +135,7 @@ def _check_github_release(headers: dict) -> dict | None:
                 break
 
         if not download_url:
-            download_url = f"https://raw.githubusercontent.com/{REPO_OWNER}/{REPO_NAME}/main/rahab.exe"
+            download_url = f"https://raw.githubusercontent.com/{REPO_OWNER}/{REPO_NAME}/main/rahab.exe?t={int(time.time())}"
 
         notes = str(data.get("body") or data.get("name") or "").strip()
         html_url = str(data.get("html_url") or REPO_URL)
@@ -145,23 +149,27 @@ def _check_github_release(headers: dict) -> dict | None:
             "sha256": _extract_sha256_from_text(notes),
             "html_url": html_url,
             "source": "release",
-        }
+        }, True
     except Exception:
-        return None
+        return None, False
 
 
-def check_for_updates(current_version: str = APP_VERSION) -> dict | None:
+def check_for_updates_with_status(current_version: str = APP_VERSION) -> tuple[dict | None, bool]:
     """
     Comprueba si existe una versión más reciente en el repositorio de GitHub
     (soporta tanto GitHub Releases como version.json en la rama main).
+    Devuelve (info_actualizacion_o_None, hubo_conexion_con_github).
     """
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "application/vnd.github+json",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
     }
 
-    release_info = _check_github_release(headers)
-    main_info = _check_version_json(headers)
+    main_info, main_reached = _check_version_json(headers)
+    release_info, release_reached = _check_github_release(headers)
+    reached = main_reached or release_reached
 
     best = None
     if release_info and main_info:
@@ -175,8 +183,14 @@ def check_for_updates(current_version: str = APP_VERSION) -> dict | None:
         best = release_info or main_info
 
     if best and is_newer_version(best["version"], current_version):
-        return best
-    return None
+        return best, True
+    return None, reached
+
+
+def check_for_updates(current_version: str = APP_VERSION) -> dict | None:
+    """Devuelve la información de actualización si hay una versión más reciente."""
+    info, _reached = check_for_updates_with_status(current_version)
+    return info
 
 
 def compute_sha256(file_path: str) -> str:
@@ -258,11 +272,22 @@ def launch_windows_updater(new_exe_path: str, target_exe_path: str, parent_pid: 
     [string]$NewExe,
     [string]$TargetExe
 )
+$targetNorm = [System.IO.Path]::GetFullPath($TargetExe)
 $deadline = (Get-Date).AddSeconds(30)
-while ((Get-Process -Id $ParentPid -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {
+while ((Get-Date) -lt $deadline) {
+    $stillRunning = $false
+    if (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue) {
+        $stillRunning = $true
+    } else {
+        $sameExe = Get-Process -ErrorAction SilentlyContinue | Where-Object {
+            try { $_.Path -and ([System.IO.Path]::GetFullPath($_.Path) -ieq $targetNorm) } catch { $false }
+        }
+        if ($sameExe) { $stillRunning = $true }
+    }
+    if (-not $stillRunning) { break }
     Start-Sleep -Milliseconds 300
 }
-for ($i = 0; $i -lt 15; $i++) {
+for ($i = 0; $i -lt 30; $i++) {
     try {
         Move-Item -LiteralPath $NewExe -Destination $TargetExe -Force -ErrorAction Stop
         break
@@ -271,7 +296,8 @@ for ($i = 0; $i -lt 15; $i++) {
     }
 }
 if (Test-Path -LiteralPath $TargetExe) {
-    Start-Process -FilePath $TargetExe
+    $workDir = Split-Path -LiteralPath $TargetExe -Parent
+    Start-Process -FilePath $TargetExe -WorkingDirectory $workDir
 }
 Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 """
