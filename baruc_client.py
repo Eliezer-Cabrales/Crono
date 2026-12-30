@@ -501,11 +501,23 @@ def enrich_assignments_with_baruc(assignments: list[dict], baruc_data: dict) -> 
         item for item in (baruc_data.get("assignments") or []) if isinstance(item, dict)
     ]
 
-    baruc_by_order: dict[int, tuple[int, dict]] = {}
+    baruc_by_order: dict[int, list[tuple[int, dict]]] = {}
     for idx, item in enumerate(baruc_items):
         order = item.get("order")
         if isinstance(order, int) and not isinstance(order, bool):
-            baruc_by_order[order] = (idx, item)
+            baruc_by_order.setdefault(order, []).append((idx, item))
+
+    def _pick_by_order(order_num: int, row_title: str) -> tuple[int, dict] | None:
+        cands = [
+            (b_idx, b_item)
+            for b_idx, b_item in baruc_by_order.get(order_num, [])
+            if b_idx not in used_baruc_indices
+        ]
+        if not cands:
+            return None
+        if len(cands) == 1:
+            return cands[0]
+        return max(cands, key=lambda pair: _title_similarity(row_title, str(pair[1].get("title") or "")))
 
     header = baruc_data.get("header") if isinstance(baruc_data.get("header"), dict) else {}
     president = str(header.get("president") or "").strip()
@@ -525,20 +537,24 @@ def enrich_assignments_with_baruc(assignments: list[dict], baruc_data: dict) -> 
     row_to_baruc: dict[int, dict] = {}
     used_baruc_indices: set[int] = set()
 
-    # Comprobar si existe correspondencia estructural exacta por 'order'
+    # Comprobar si existe correspondencia estructural exacta por 'order' (sin órdenes duplicados)
     baruc_orders_set = set(baruc_by_order.keys())
+    has_unique_orders = all(len(v) == 1 for v in baruc_by_order.values())
     exact_order_structure = (
-        bool(regular_orders)
+        has_unique_orders
+        and bool(regular_orders)
         and len(regular_orders) == len(baruc_items)
         and set(regular_orders) == baruc_orders_set
     )
 
     if exact_order_structure:
         for row_idx in regular_indices:
-            part_num = _extract_leading_order(str(assignments[row_idx].get("title") or ""))
-            if part_num is not None and part_num in baruc_by_order:
-                b_idx, b_item = baruc_by_order[part_num]
-                if b_idx not in used_baruc_indices:
+            r_title = str(assignments[row_idx].get("title") or "")
+            part_num = _extract_leading_order(r_title)
+            if part_num is not None:
+                picked = _pick_by_order(part_num, r_title)
+                if picked is not None:
+                    b_idx, b_item = picked
                     row_to_baruc[row_idx] = b_item
                     used_baruc_indices.add(b_idx)
     else:
@@ -566,10 +582,12 @@ def enrich_assignments_with_baruc(assignments: list[dict], baruc_data: dict) -> 
         for row_idx in regular_indices:
             if row_idx in row_to_baruc:
                 continue
-            part_num = _extract_leading_order(str(assignments[row_idx].get("title") or ""))
-            if part_num is not None and part_num in baruc_by_order:
-                b_idx, b_item = baruc_by_order[part_num]
-                if b_idx not in used_baruc_indices:
+            r_title = str(assignments[row_idx].get("title") or "")
+            part_num = _extract_leading_order(r_title)
+            if part_num is not None:
+                picked = _pick_by_order(part_num, r_title)
+                if picked is not None:
+                    b_idx, b_item = picked
                     row_to_baruc[row_idx] = b_item
                     used_baruc_indices.add(b_idx)
 

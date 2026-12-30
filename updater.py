@@ -75,7 +75,7 @@ def is_allowed_update_url(url: str) -> bool:
 def _extract_sha256_from_text(text: str) -> str | None:
     if not isinstance(text, str):
         return None
-    match = re.search(r"sha256[:\s]+([0-9a-fA-F]{64})", text)
+    match = re.search(r"sha-?256[\s:`*_=-]+([0-9a-fA-F]{64})", text, re.IGNORECASE)
     return match.group(1).lower() if match else None
 
 
@@ -147,12 +147,12 @@ def _check_version_json(headers: dict) -> tuple[dict | None, bool]:
 def _check_github_release(headers: dict) -> tuple[dict | None, bool]:
     url = f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/latest"
     try:
-        resp = requests.get(url, headers=headers, timeout=CHECK_TIMEOUT)
-        if resp.status_code == 404:
-            return None, True
-        if resp.status_code != 200:
-            return None, False
-        data = resp.json()
+        with _get_with_safe_redirects(url, headers=headers, timeout=CHECK_TIMEOUT) as resp:
+            if resp.status_code == 404:
+                return None, True
+            if resp.status_code != 200 or not is_allowed_update_url(resp.url):
+                return None, False
+            data = resp.json()
         if not isinstance(data, dict):
             return None, True
         tag = str(data.get("tag_name", "")).strip()
@@ -335,20 +335,47 @@ try {
         if (-not $stillRunning) { break }
         Start-Sleep -Milliseconds 300
     }
-    if ($ExpectedSha256 -and (Test-Path -LiteralPath $NewExe)) {
+    if (-not (Test-Path -LiteralPath $NewExe)) {
+        exit 1
+    }
+    if ($ExpectedSha256) {
         $actualHash = (Get-FileHash -LiteralPath $NewExe -Algorithm SHA256).Hash
         if ($actualHash -ine $ExpectedSha256) {
             Remove-Item -LiteralPath $NewExe -Force -ErrorAction SilentlyContinue
             exit 1
         }
     }
+    $backupExe = "$TargetExe.bak"
+    $swapped = $false
     for ($i = 0; $i -lt 30; $i++) {
         try {
-            Move-Item -LiteralPath $NewExe -Destination $TargetExe -Force -ErrorAction Stop
-            break
+            if (Test-Path -LiteralPath $backupExe) {
+                Remove-Item -LiteralPath $backupExe -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath $TargetExe) {
+                Move-Item -LiteralPath $TargetExe -Destination $backupExe -Force -ErrorAction Stop
+            }
+            try {
+                Move-Item -LiteralPath $NewExe -Destination $TargetExe -Force -ErrorAction Stop
+                $swapped = $true
+                break
+            } catch {
+                if ((Test-Path -LiteralPath $backupExe) -and (-not (Test-Path -LiteralPath $TargetExe))) {
+                    Move-Item -LiteralPath $backupExe -Destination $TargetExe -Force -ErrorAction SilentlyContinue
+                }
+                throw
+            }
         } catch {
             Start-Sleep -Milliseconds 500
         }
+    }
+    if ($swapped) {
+        Remove-Item -LiteralPath $backupExe -Force -ErrorAction SilentlyContinue
+    } else {
+        if ((Test-Path -LiteralPath $backupExe) -and (-not (Test-Path -LiteralPath $TargetExe))) {
+            Move-Item -LiteralPath $backupExe -Destination $TargetExe -Force -ErrorAction SilentlyContinue
+        }
+        exit 1
     }
     if (Test-Path -LiteralPath $TargetExe) {
         # Limpiar variables heredadas del bootloader de PyInstaller para que el nuevo EXE

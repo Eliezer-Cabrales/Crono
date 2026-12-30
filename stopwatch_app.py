@@ -1082,6 +1082,13 @@ class StopwatchApp(QWidget):
         self.btn_refresh.setEnabled(True)
         self.btn_refresh.setText("↻ Actualizar")
 
+        if self.is_running:
+            self.sync_status_label.setText(
+                "Cronómetro en marcha: actualización en segundo plano omitida para no interrumpir la medición."
+            )
+            self.sync_status_label.setStyleSheet("font-size: 11px; color: #D97706;")
+            return
+
         used_baruc_fallback = False
         items = list(raw_data)
 
@@ -1131,6 +1138,7 @@ class StopwatchApp(QWidget):
             built_assignments = enrich_assignments_with_baruc(built_assignments, baruc_data)
 
         self.assignments = built_assignments
+        self.active_row_index = -1
         self.is_weekend_session = bool(is_weekend)
         self._last_auto_report_fingerprint = None
         self._pending_auto_resend = False
@@ -1905,6 +1913,9 @@ class StopwatchApp(QWidget):
         self.display_window.move(target_screen.geometry().topLeft())
         self.display_window.showFullScreen()
 
+        if self.is_msg_visible:
+            self.display_window.msg_label.setText(self.msg_input.text().strip())
+
         self.update_interfaces()
 
     def hard_reset_timer(self):
@@ -1920,10 +1931,8 @@ class StopwatchApp(QWidget):
         self.timer.stop()
         if hasattr(self, "btn_toggle"):
             self.btn_toggle.setText("Iniciar")
-        if self.timer_mode == "Regresiva":
-            self.time_left = self.total_duration
-        else:
-            self.time_elapsed = 0.0
+        self.time_elapsed = 0.0
+        self.time_left = self.total_duration
         self.update_interfaces()
 
     def _can_send_baruc_report(self) -> bool:
@@ -2085,6 +2094,7 @@ class StopwatchApp(QWidget):
             next_row = self.active_row_index + 1
             if 0 <= next_row < self.table.rowCount():
                 self.table.selectRow(next_row)
+                self.sync_timer_from_row(next_row)
 
             self._maybe_auto_send_report()
 

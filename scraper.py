@@ -71,7 +71,8 @@ def _fetch_html(url: str, headers: dict, max_redirects: int = 5) -> str | None:
                     return None
                 chunks.append(chunk)
 
-            encoding = response.encoding or "utf-8"
+            ctype = (response.headers.get("Content-Type") or "").lower()
+            encoding = response.encoding if ("charset=" in ctype and response.encoding) else "utf-8"
             return b"".join(chunks).decode(encoding, errors="replace")
 
     return None
@@ -257,9 +258,10 @@ def get_meeting_data(reference_date: datetime | None = None):
         week_soup = BeautifulSoup(week_html, "html.parser")
 
         assignments = []
-        time_pattern = re.compile(r"\((\d+)\s*min[s]?\.?\)")
+        time_pattern = re.compile(r"\((\d+)\s*min[s]?\.?\)", re.IGNORECASE)
 
-        all_paragraphs = week_soup.find_all("p")
+        root = week_soup.find("article") or week_soup
+        all_paragraphs = root.find_all("p")
 
         for p in all_paragraphs:
             p_text = " ".join(p.get_text().split())
@@ -272,6 +274,8 @@ def get_meeting_data(reference_date: datetime | None = None):
             match = time_pattern.search(p_text)
             if match:
                 duration = int(match.group(1))
+                if duration <= 0:
+                    continue
 
                 # Search for the nearest h3 in the DOM tree (going upwards)
                 title_element = p.find_previous("h3")

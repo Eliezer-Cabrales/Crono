@@ -15,17 +15,29 @@ import sys
 from updater import compute_sha256
 from version import APP_VERSION
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+VERSION_PY_PATH = os.path.join(BASE_DIR, "version.py")
 
-def update_version_py(new_version: str) -> None:
-    with open("version.py", "r", encoding="utf-8") as f:
+
+def update_version_py(new_version: str) -> str:
+    with open(VERSION_PY_PATH, "r", encoding="utf-8") as f:
         content = f.read()
     updated = re.sub(
         r'APP_VERSION\s*=\s*"[^"]+"',
         f'APP_VERSION = "{new_version}"',
         content,
     )
-    with open("version.py", "w", encoding="utf-8") as f:
+    with open(VERSION_PY_PATH, "w", encoding="utf-8") as f:
         f.write(updated)
+    return content
+
+
+def _restore_version_py(original_content: str) -> None:
+    try:
+        with open(VERSION_PY_PATH, "w", encoding="utf-8") as f:
+            f.write(original_content)
+    except OSError:
+        pass
 
 
 def write_windows_version_info(version_str: str, output_path: str = "version_info.txt") -> None:
@@ -80,14 +92,15 @@ def main() -> None:
         print(f"Versión inválida: {version_str}. Usa formato semver como 2.2.0.")
         sys.exit(1)
 
-    update_version_py(version_str)
-    version_info_path = "version_info.txt"
+    original_version_py = update_version_py(version_str)
+    version_info_path = os.path.join(BASE_DIR, "version_info.txt")
     write_windows_version_info(version_str, version_info_path)
     print(f"Compilando Rahab v{version_str}...")
 
     try:
         result = subprocess.run(
             [sys.executable, "-m", "PyInstaller", "--clean", "--noconfirm", "main.spec"],
+            cwd=BASE_DIR,
             check=False,
         )
     finally:
@@ -98,26 +111,30 @@ def main() -> None:
                 pass
 
     if result.returncode != 0:
-        print("Error al compilar con PyInstaller.")
+        _restore_version_py(original_version_py)
+        print("Error al compilar con PyInstaller. Se restauró version.py.")
         sys.exit(result.returncode)
 
-    dist_exe = os.path.join("dist", "main.exe")
+    dist_exe = os.path.join(BASE_DIR, "dist", "main.exe")
     if not os.path.exists(dist_exe):
-        print("No se encontró dist/main.exe tras la compilación.")
+        _restore_version_py(original_version_py)
+        print("No se encontró dist/main.exe tras la compilación. Se restauró version.py.")
         sys.exit(1)
 
-    os.replace(dist_exe, "rahab.exe")
+    target_exe = os.path.join(BASE_DIR, "rahab.exe")
+    os.replace(dist_exe, target_exe)
     for folder in ("build", "dist"):
-        if os.path.isdir(folder):
-            shutil.rmtree(folder, ignore_errors=True)
+        fpath = os.path.join(BASE_DIR, folder)
+        if os.path.isdir(fpath):
+            shutil.rmtree(fpath, ignore_errors=True)
 
-    sha256 = compute_sha256("rahab.exe")
+    sha256 = compute_sha256(target_exe)
     metadata = {
         "version": version_str,
         "notes": notes,
         "sha256": sha256,
     }
-    with open("version.json", "w", encoding="utf-8") as f:
+    with open(os.path.join(BASE_DIR, "version.json"), "w", encoding="utf-8") as f:
         json.dump(metadata, f, indent=2, ensure_ascii=False)
         f.write("\n")
 

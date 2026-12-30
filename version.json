@@ -1,5 +1,5 @@
 {
-  "version": "2.3.2",
-  "notes": "Ajustes de informes Baruc, cierre seguro al enviar y limpieza del repositorio",
-  "sha256": "2673940b0f2d090c81620c85dfb5ffaf6f82b1e392d132878c5e6eac46f94d3f"
+  "version": "2.3.3",
+  "notes": "Corrección de bugs en cronómetro, actualizador con rollback, scraper UTF-8 y seguridad en integración Baruc",
+  "sha256": "670d9e3cfe7e4df8f395181bef886ae08b96baa101b9992aba1fe9563f68e575"
 }
