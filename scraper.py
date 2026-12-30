@@ -34,27 +34,47 @@ def _is_jw_url(url: str) -> bool:
     return parsed.scheme == "https" and (parsed.hostname or "").lower() in ALLOWED_JW_HOSTS
 
 
-def _fetch_html(url: str, headers: dict) -> str | None:
-    """Descarga HTML de jw.org con timeout, validación de dominio y límite de tamaño."""
-    if not _is_jw_url(url):
-        return None
-
-    with requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT, stream=True) as response:
-        if response.status_code != 200 or not _is_jw_url(response.url):
+def _fetch_html(url: str, headers: dict, max_redirects: int = 5) -> str | None:
+    """Descarga HTML de jw.org validando cada redirección, dominio HTTPS y límite de tamaño."""
+    current_url = url
+    for _ in range(max_redirects):
+        if not _is_jw_url(current_url):
             return None
 
-        chunks = []
-        total = 0
-        for chunk in response.iter_content(chunk_size=16384):
-            if not chunk:
+        with requests.get(
+            current_url,
+            headers=headers,
+            timeout=REQUEST_TIMEOUT,
+            stream=True,
+            allow_redirects=False,
+        ) as response:
+            if response.status_code in (301, 302, 303, 307, 308):
+                location = response.headers.get("Location", "")
+                if not location:
+                    return None
+                next_url = urljoin(current_url, location)
+                if not _is_jw_url(next_url):
+                    return None
+                current_url = next_url
                 continue
-            total += len(chunk)
-            if total > MAX_HTML_BYTES:
-                return None
-            chunks.append(chunk)
 
-        encoding = response.encoding or "utf-8"
-        return b"".join(chunks).decode(encoding, errors="replace")
+            if response.status_code != 200 or not _is_jw_url(response.url):
+                return None
+
+            chunks = []
+            total = 0
+            for chunk in response.iter_content(chunk_size=16384):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > MAX_HTML_BYTES:
+                    return None
+                chunks.append(chunk)
+
+            encoding = response.encoding or "utf-8"
+            return b"".join(chunks).decode(encoding, errors="replace")
+
+    return None
 
 
 def get_mwb_storage_name(reference_date):

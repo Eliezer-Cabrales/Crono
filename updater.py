@@ -79,14 +79,47 @@ def _extract_sha256_from_text(text: str) -> str | None:
     return match.group(1).lower() if match else None
 
 
+def _get_with_safe_redirects(
+    url: str,
+    headers: dict,
+    timeout: int,
+    stream: bool = False,
+    max_redirects: int = 5,
+) -> requests.Response:
+    """Realiza GET validando cada salto de redirección contra ALLOWED_UPDATE_HOSTS."""
+    current_url = url
+    for _ in range(max_redirects):
+        if not is_allowed_update_url(current_url):
+            raise ValueError("URL de actualización no permitida.")
+        resp = requests.get(
+            current_url,
+            headers=headers,
+            timeout=timeout,
+            stream=stream,
+            allow_redirects=False,
+        )
+        if resp.status_code in (301, 302, 303, 307, 308):
+            location = resp.headers.get("Location", "")
+            resp.close()
+            if not location:
+                raise ValueError("Redirección inválida al consultar la actualización.")
+            next_url = requests.compat.urljoin(current_url, location)
+            if not is_allowed_update_url(next_url):
+                raise ValueError("Redirección a un dominio no autorizado.")
+            current_url = next_url
+            continue
+        return resp
+    raise ValueError("Demasiadas redirecciones al consultar la actualización.")
+
+
 def _check_version_json(headers: dict) -> tuple[dict | None, bool]:
     cache_bust = int(time.time())
     url = f"https://raw.githubusercontent.com/{REPO_OWNER}/{REPO_NAME}/main/version.json?t={cache_bust}"
     try:
-        resp = requests.get(url, headers=headers, timeout=CHECK_TIMEOUT)
-        if resp.status_code != 200 or not is_allowed_update_url(resp.url):
-            return None, False
-        data = resp.json()
+        with _get_with_safe_redirects(url, headers=headers, timeout=CHECK_TIMEOUT) as resp:
+            if resp.status_code != 200 or not is_allowed_update_url(resp.url):
+                return None, False
+            data = resp.json()
         if not isinstance(data, dict):
             return None, True
         version = str(data.get("version", "")).strip()
@@ -209,11 +242,17 @@ def download_update(
     progress_callback=None,
 ) -> str:
     """
-    Descarga el nuevo ejecutable verificando host HTTPS, tamaño, cabecera PE ('MZ')
-    y opcionalmente el hash SHA-256.
+    Descarga el nuevo ejecutable verificando host HTTPS en cada redirección,
+    tamaño, cabecera PE ('MZ') y hash SHA-256 obligatorio.
     """
     if not is_allowed_update_url(download_url):
         raise ValueError("URL de descarga no permitida.")
+
+    if not isinstance(expected_sha256, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256.strip()):
+        raise ValueError(
+            "La actualización no incluye un hash SHA-256 válido; descarga cancelada por seguridad."
+        )
+    expected_sha256_clean = expected_sha256.strip().lower()
 
     headers = {"User-Agent": USER_AGENT}
     hasher = hashlib.sha256()
@@ -221,7 +260,9 @@ def download_update(
     first_bytes = b""
 
     try:
-        with requests.get(download_url, headers=headers, stream=True, timeout=DOWNLOAD_TIMEOUT) as resp:
+        with _get_with_safe_redirects(
+            download_url, headers=headers, timeout=DOWNLOAD_TIMEOUT, stream=True
+        ) as resp:
             if resp.status_code != 200:
                 raise ValueError(f"Error HTTP {resp.status_code} al descargar la actualización.")
             if not is_allowed_update_url(resp.url):
@@ -249,7 +290,7 @@ def download_update(
             raise ValueError("El archivo descargado no es un ejecutable de Windows válido.")
 
         actual_sha256 = hasher.hexdigest().lower()
-        if expected_sha256 and not hmac.compare_digest(actual_sha256, expected_sha256.lower()):
+        if not hmac.compare_digest(actual_sha256, expected_sha256_clean):
             raise ValueError("La verificación de integridad (SHA-256) ha fallado.")
 
         return dest_path
@@ -262,49 +303,65 @@ def download_update(
         raise
 
 
-def launch_windows_updater(new_exe_path: str, target_exe_path: str, parent_pid: int) -> None:
+def launch_windows_updater(
+    new_exe_path: str,
+    target_exe_path: str,
+    parent_pid: int,
+    expected_sha256: str | None = None,
+) -> None:
     """
     Lanza un script PowerShell temporal que espera a que Rahab se cierre,
-    reemplaza el ejecutable y vuelve a abrir la nueva versión.
+    verifica nuevamente el SHA-256, reemplaza el ejecutable y vuelve a abrir la nueva versión.
     """
     ps_script = """param(
     [int]$ParentPid,
     [string]$NewExe,
-    [string]$TargetExe
+    [string]$TargetExe,
+    [string]$ExpectedSha256 = ""
 )
-$targetNorm = [System.IO.Path]::GetFullPath($TargetExe)
-$deadline = (Get-Date).AddSeconds(30)
-while ((Get-Date) -lt $deadline) {
-    $stillRunning = $false
-    if (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue) {
-        $stillRunning = $true
-    } else {
-        $sameExe = Get-Process -ErrorAction SilentlyContinue | Where-Object {
-            try { $_.Path -and ([System.IO.Path]::GetFullPath($_.Path) -ieq $targetNorm) } catch { $false }
+try {
+    $targetNorm = [System.IO.Path]::GetFullPath($TargetExe)
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $deadline) {
+        $stillRunning = $false
+        if (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue) {
+            $stillRunning = $true
+        } else {
+            $sameExe = Get-Process -ErrorAction SilentlyContinue | Where-Object {
+                try { $_.Path -and ([System.IO.Path]::GetFullPath($_.Path) -ieq $targetNorm) } catch { $false }
+            }
+            if ($sameExe) { $stillRunning = $true }
         }
-        if ($sameExe) { $stillRunning = $true }
+        if (-not $stillRunning) { break }
+        Start-Sleep -Milliseconds 300
     }
-    if (-not $stillRunning) { break }
-    Start-Sleep -Milliseconds 300
-}
-for ($i = 0; $i -lt 30; $i++) {
-    try {
-        Move-Item -LiteralPath $NewExe -Destination $TargetExe -Force -ErrorAction Stop
-        break
-    } catch {
-        Start-Sleep -Milliseconds 500
+    if ($ExpectedSha256 -and (Test-Path -LiteralPath $NewExe)) {
+        $actualHash = (Get-FileHash -LiteralPath $NewExe -Algorithm SHA256).Hash
+        if ($actualHash -ine $ExpectedSha256) {
+            Remove-Item -LiteralPath $NewExe -Force -ErrorAction SilentlyContinue
+            exit 1
+        }
     }
+    for ($i = 0; $i -lt 30; $i++) {
+        try {
+            Move-Item -LiteralPath $NewExe -Destination $TargetExe -Force -ErrorAction Stop
+            break
+        } catch {
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    if (Test-Path -LiteralPath $TargetExe) {
+        # Limpiar variables heredadas del bootloader de PyInstaller para que el nuevo EXE
+        # extraiga su propio _MEI temporal y no intente cargar python313.dll del proceso anterior.
+        $env:PYINSTALLER_RESET_ENVIRONMENT = "1"
+        Remove-Item Env:_MEIPASS2 -ErrorAction SilentlyContinue
+        Get-ChildItem Env:_PYI_* -ErrorAction SilentlyContinue | Remove-Item -ErrorAction SilentlyContinue
+        $workDir = Split-Path -LiteralPath $TargetExe -Parent
+        Start-Process -FilePath $TargetExe -WorkingDirectory $workDir
+    }
+} finally {
+    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 }
-if (Test-Path -LiteralPath $TargetExe) {
-    # Limpiar variables heredadas del bootloader de PyInstaller para que el nuevo EXE
-    # extraiga su propio _MEI temporal y no intente cargar python313.dll del proceso anterior.
-    $env:PYINSTALLER_RESET_ENVIRONMENT = "1"
-    Remove-Item Env:_MEIPASS2 -ErrorAction SilentlyContinue
-    Get-ChildItem Env:_PYI_* -ErrorAction SilentlyContinue | Remove-Item -ErrorAction SilentlyContinue
-    $workDir = Split-Path -LiteralPath $TargetExe -Parent
-    Start-Process -FilePath $TargetExe -WorkingDirectory $workDir
-}
-Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 """
     with tempfile.NamedTemporaryFile(
         mode="w",
@@ -327,22 +384,26 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
             p for p in clean_env["PATH"].split(os.pathsep) if "_MEI" not in p
         )
 
+    cmd = [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        script_path,
+        "-ParentPid",
+        str(int(parent_pid)),
+        "-NewExe",
+        os.path.abspath(new_exe_path),
+        "-TargetExe",
+        os.path.abspath(target_exe_path),
+    ]
+    if expected_sha256 and re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256.strip()):
+        cmd.extend(["-ExpectedSha256", expected_sha256.strip().lower()])
+
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     subprocess.Popen(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            script_path,
-            "-ParentPid",
-            str(int(parent_pid)),
-            "-NewExe",
-            os.path.abspath(new_exe_path),
-            "-TargetExe",
-            os.path.abspath(target_exe_path),
-        ],
+        cmd,
         env=clean_env,
         creationflags=creation_flags,
         close_fds=True,

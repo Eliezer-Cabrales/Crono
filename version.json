@@ -1,5 +1,5 @@
 {
-  "version": "2.2.1",
-  "notes": "Corrección al relanzar tras actualizar (limpieza de variables de PyInstaller)",
-  "sha256": "3cbe1047e61d08e70fc1c553c05a91b3cdf47f5fa90613eb6bf34c853f9a67d1"
+  "version": "2.2.2",
+  "notes": "Mejoras de seguridad y estabilidad en cronometro y actualizador",
+  "sha256": "cfb71cc6afa418e590c5b779dfd6a86d4e70b1dd52c05876a844370dcc77629a"
 }

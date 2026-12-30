@@ -214,6 +214,10 @@ class DisplayWindow(QWidget):
         else:
             super().keyPressEvent(event)
 
+    def closeEvent(self, event):
+        self.real_time_timer.stop()
+        super().closeEvent(event)
+
 
 class AddEditDialog(QDialog):
     def __init__(
@@ -819,6 +823,24 @@ class StopwatchApp(QWidget):
         self.sync_status_label.setText(f"Participantes actualizados desde Baruc — {cong}{visit_tag} ({now_str}).")
         self.sync_status_label.setStyleSheet("font-size: 11px; color: #2E7D32;")
 
+    def _show_plain_message(
+        self,
+        icon: QMessageBox.Icon,
+        title: str,
+        text: str,
+        buttons: QMessageBox.StandardButton = QMessageBox.StandardButton.Ok,
+        default_button: QMessageBox.StandardButton = QMessageBox.StandardButton.Ok,
+    ) -> QMessageBox.StandardButton:
+        """Muestra un QMessageBox forzando texto plano (sin interpretar HTML externo)."""
+        box = QMessageBox(self)
+        box.setIcon(icon)
+        box.setWindowTitle(title)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(text)
+        box.setStandardButtons(buttons)
+        box.setDefaultButton(default_button)
+        return QMessageBox.StandardButton(box.exec())
+
     def _on_baruc_enrich_failed(self, error_msg: str):
         self.btn_refresh_baruc.setEnabled(True)
         self.btn_refresh_baruc.setText("↻ Baruc")
@@ -827,10 +849,10 @@ class StopwatchApp(QWidget):
         self.sync_status_label.setText(f"Baruc: {error_msg}")
         self.sync_status_label.setStyleSheet("font-size: 11px; color: #D97706;")
         if getattr(self, "_baruc_enrich_is_manual", False):
-            QMessageBox.warning(
-                self,
+            self._show_plain_message(
+                QMessageBox.Icon.Warning,
                 "Error al consultar Baruc",
-                f"No se pudieron actualizar los participantes desde Baruc:\n\n{error_msg}"
+                f"No se pudieron actualizar los participantes desde Baruc:\n\n{error_msg}",
             )
 
     def refresh_assignments(self):
@@ -984,15 +1006,15 @@ class StopwatchApp(QWidget):
         self.raise_()
         self.activateWindow()
 
-        reply = QMessageBox.question(
-            self,
+        reply = self._show_plain_message(
+            QMessageBox.Icon.Question,
             "Nueva versión disponible",
             f"Hay una nueva versión de Rahab disponible en el repositorio.\n\n"
             f"Versión actual: v{APP_VERSION}\n"
             f"Nueva versión: v{new_ver}{notes_block}\n\n"
             f"¿Deseas actualizar ahora?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes
+            QMessageBox.StandardButton.Yes,
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
@@ -1033,14 +1055,15 @@ class StopwatchApp(QWidget):
         self.update_progress_dialog.setValue(0)
         self.update_progress_dialog.show()
 
+        expected_sha256 = update_info.get("sha256")
         self.update_download_thread = UpdateDownloadThread(
             download_url=update_info["download_url"],
             dest_path=new_exe_path,
-            expected_sha256=update_info.get("sha256"),
+            expected_sha256=expected_sha256,
         )
         self.update_download_thread.progress.connect(self._on_update_download_progress)
         self.update_download_thread.finished_ok.connect(
-            lambda path: self._on_update_download_finished(path, current_exe)
+            lambda path: self._on_update_download_finished(path, current_exe, expected_sha256)
         )
         self.update_download_thread.failed.connect(self._on_update_download_failed)
         self.update_download_thread.start()
@@ -1055,18 +1078,23 @@ class StopwatchApp(QWidget):
         else:
             self.update_progress_dialog.setMaximum(0)
 
-    def _on_update_download_finished(self, new_exe_path: str, current_exe: str):
+    def _on_update_download_finished(
+        self,
+        new_exe_path: str,
+        current_exe: str,
+        expected_sha256: str | None = None,
+    ):
         if self.update_progress_dialog:
             self.update_progress_dialog.close()
             self.update_progress_dialog = None
 
         try:
-            launch_windows_updater(new_exe_path, current_exe, os.getpid())
+            launch_windows_updater(new_exe_path, current_exe, os.getpid(), expected_sha256=expected_sha256)
         except Exception as e:
-            QMessageBox.critical(
-                self,
+            self._show_plain_message(
+                QMessageBox.Icon.Critical,
                 "Error al aplicar actualización",
-                f"La descarga terminó, pero no se pudo iniciar el actualizador:\n{e}"
+                f"La descarga terminó, pero no se pudo iniciar el actualizador:\n{e}",
             )
             return
 
@@ -1079,10 +1107,10 @@ class StopwatchApp(QWidget):
             self.update_progress_dialog.close()
             self.update_progress_dialog = None
 
-        QMessageBox.warning(
-            self,
+        self._show_plain_message(
+            QMessageBox.Icon.Warning,
             "Error al actualizar",
-            f"No se pudo completar la descarga de la actualización:\n{error_msg}"
+            f"No se pudo completar la descarga de la actualización:\n{error_msg}",
         )
 
     def closeEvent(self, event):
@@ -1100,9 +1128,13 @@ class StopwatchApp(QWidget):
         event.accept()
 
     def load_config(self):
+        app_dir = os.path.dirname(
+            os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__)
+        )
+        legacy_path = os.path.join(app_dir, "rahab_config.json")
         candidate_paths = [self.config_file]
-        if self.config_file != "rahab_config.json":
-            candidate_paths.append("rahab_config.json")
+        if os.path.abspath(self.config_file) != os.path.abspath(legacy_path):
+            candidate_paths.append(legacy_path)
 
         for path in candidate_paths:
             if os.path.exists(path):
@@ -1144,14 +1176,22 @@ class StopwatchApp(QWidget):
             "baruc_domain": self.baruc_domain,
             "baruc_token_dpapi": self.baruc_token_dpapi,
         }
+        tmp_path = self.config_file + ".tmp"
         try:
             parent_dir = os.path.dirname(self.config_file)
             if parent_dir:
                 os.makedirs(parent_dir, exist_ok=True)
-            with open(self.config_file, "w", encoding="utf-8") as f:
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.config_file)
         except Exception:
-            pass
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
     def init_ui(self):
         main_layout = QVBoxLayout()
@@ -1419,7 +1459,7 @@ class StopwatchApp(QWidget):
             self.time_left = self.total_duration - new_seconds
 
             if self.is_running:
-                self.last_update_time = time.time()
+                self.last_update_time = time.monotonic()
 
             item = self.table.item(row, self._col_real())
             if item:
@@ -1472,7 +1512,12 @@ class StopwatchApp(QWidget):
                         self.assignments[row]["is_zoom"] = (modality or "").lower() == "zoom"
                     self.refresh_table()
                     self.table.selectRow(row)
-                    self.on_assignment_selected()
+                    if self.is_running and row == self.active_row_index:
+                        self.total_duration = float(int(dur) * 60)
+                        self.time_left = self.total_duration - self.time_elapsed
+                        self.update_interfaces()
+                    else:
+                        self.on_assignment_selected()
 
     def delete_slot(self):
         if self.is_running:
@@ -1660,7 +1705,7 @@ class StopwatchApp(QWidget):
 
                 self.is_running = True
                 self.btn_toggle.setText("Parar")
-                self.last_update_time = time.time()
+                self.last_update_time = time.monotonic()
                 self.update_interfaces()
                 self.timer.start(100)
 
@@ -1668,8 +1713,8 @@ class StopwatchApp(QWidget):
         if not self.is_running or self.active_row_index < 0 or self.active_row_index >= len(self.assignments):
             return
 
-        current_time = time.time()
-        elapsed = current_time - self.last_update_time
+        current_time = time.monotonic()
+        elapsed = max(0.0, current_time - self.last_update_time)
         self.last_update_time = current_time
 
         if self.timer_mode == "Regresiva":

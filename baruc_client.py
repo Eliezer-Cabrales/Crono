@@ -3,9 +3,11 @@
 import base64
 import ctypes
 from ctypes import wintypes
+import ipaddress
 import json
 import os
 import re
+import socket
 import unicodedata
 from urllib.parse import urlparse
 
@@ -230,6 +232,32 @@ def _is_same_baruc_host(expected_domain: str, candidate_url: str) -> bool:
     return host == expected or host == f"www.{expected}" or f"www.{host}" == expected
 
 
+def _validate_public_dns(domain: str) -> None:
+    """Rechaza dominios que resuelvan a direcciones privadas, loopback o reservadas."""
+    try:
+        infos = socket.getaddrinfo(domain, 443, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return
+
+    for info in infos:
+        addr = info[4][0]
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            raise BarucError(
+                "El dominio de Baruc resuelve a una dirección de red privada o local no permitida."
+            )
+
+
 def fetch_baruc_schedule(
     domain: str,
     plain_token: str,
@@ -247,6 +275,8 @@ def fetch_baruc_schedule(
     token = clean_token(plain_token)
     if not token:
         raise BarucError("No hay un token de Baruc configurado.")
+
+    _validate_public_dns(clean_domain)
 
     url = f"https://{clean_domain}{BARUC_ENDPOINT_PATH}"
     params = {}

@@ -106,7 +106,7 @@ def main() -> None:
         print("No se encontró dist/main.exe tras la compilación.")
         sys.exit(1)
 
-    shutil.move(dist_exe, "rahab.exe")
+    os.replace(dist_exe, "rahab.exe")
     for folder in ("build", "dist"):
         if os.path.isdir(folder):
             shutil.rmtree(folder, ignore_errors=True)
