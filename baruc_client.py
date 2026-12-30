@@ -9,6 +9,7 @@ import os
 import re
 import socket
 import unicodedata
+from datetime import datetime
 from urllib.parse import urlparse
 
 import requests
@@ -18,7 +19,9 @@ from version import APP_VERSION, REPO_URL
 BARUC_TIMEOUT = 10
 MAX_BARUC_BYTES = 2 * 1024 * 1024  # 2 MB
 BARUC_ENDPOINT_PATH = "/api/v1/rahab"
+BARUC_TIMINGS_ENDPOINT_PATH = "/api/v1/rahab/timings"
 DPAPI_ENTROPY = b"Rahab-Baruc-Token-v1"
+DPAPI_TIMINGS_ENTROPY = b"Rahab-Baruc-Timings-Token-v1"
 CRYPTPROTECT_UI_FORBIDDEN = 0x01
 
 USER_AGENT = f"Rahab/{APP_VERSION} (+{REPO_URL})"
@@ -45,7 +48,7 @@ def _make_blob(raw: bytes) -> tuple[_DATA_BLOB, ctypes.Array]:
     return blob, buf
 
 
-def protect_token(plain_token: str) -> str:
+def protect_token(plain_token: str, entropy: bytes = DPAPI_ENTROPY) -> str:
     """
     Cifra el token usando Windows DPAPI (vinculado al usuario actual de Windows
     más entropía específica de Rahab) y devuelve una cadena Base64.
@@ -77,7 +80,7 @@ def protect_token(plain_token: str) -> str:
     kernel32.LocalFree.restype = ctypes.c_void_p
 
     in_blob, _in_buf = _make_blob(token.encode("utf-8"))
-    ent_blob, _ent_buf = _make_blob(DPAPI_ENTROPY)
+    ent_blob, _ent_buf = _make_blob(entropy)
     out_blob = _DATA_BLOB()
 
     ok = crypt32.CryptProtectData(
@@ -101,7 +104,7 @@ def protect_token(plain_token: str) -> str:
     return base64.b64encode(encrypted).decode("ascii")
 
 
-def unprotect_token(protected_b64: str) -> str | None:
+def unprotect_token(protected_b64: str, entropy: bytes = DPAPI_ENTROPY) -> str | None:
     """
     Descifra un token previamente protegido con protect_token().
     Devuelve None si está vacío, corrupto o no pertenece a este usuario de Windows.
@@ -136,7 +139,7 @@ def unprotect_token(protected_b64: str) -> str | None:
     kernel32.LocalFree.restype = ctypes.c_void_p
 
     in_blob, _in_buf = _make_blob(encrypted)
-    ent_blob, _ent_buf = _make_blob(DPAPI_ENTROPY)
+    ent_blob, _ent_buf = _make_blob(entropy)
     out_blob = _DATA_BLOB()
 
     ok = crypt32.CryptUnprotectData(
@@ -651,3 +654,173 @@ def build_assignments_from_baruc(baruc_data: dict) -> list[dict]:
         items.append(entry)
 
     return items
+
+
+def build_timing_report_payload(
+    assignments: list[dict],
+    is_weekend: bool,
+    is_auto_sent: bool = False,
+    app_version: str = APP_VERSION,
+    meeting_date: str | None = None,
+) -> dict:
+    """Construye el payload JSON validado para POST /api/v1/rahab/timings en Baruc."""
+    clean_items = []
+    for item in (assignments or [])[:30]:
+        if not isinstance(item, dict):
+            continue
+        title = " ".join(str(item.get("title") or "Asignación").split())[:180]
+        if not title:
+            title = "Asignación"
+        assignee = " ".join(str(item.get("assignee") or "").split())[:140]
+        raw_mod = str(item.get("modality") or "").strip().lower()
+        if raw_mod not in ("presencial", "zoom"):
+            raw_mod = "zoom" if item.get("is_zoom") else ""
+        try:
+            planned_secs = max(1, min(14400, int(round(float(item.get("duration_mins", 1)) * 60))))
+        except (ValueError, TypeError, OverflowError):
+            planned_secs = 60
+        try:
+            actual_secs = max(0, min(28800, int(round(float(item.get("actual_seconds", 0.0))))))
+        except (ValueError, TypeError, OverflowError):
+            actual_secs = 0
+        clean_items.append(
+            {
+                "title": title,
+                "assignee": assignee,
+                "modality": raw_mod,
+                "planned_seconds": planned_secs,
+                "actual_seconds": actual_secs,
+            }
+        )
+
+    if not clean_items:
+        raise BarucError("No hay asignaciones en la tabla para enviar.")
+
+    m_date = meeting_date if (meeting_date and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(meeting_date))) else datetime.now().strftime("%Y-%m-%d")
+    m_type = "fin_semana" if is_weekend else "entre_semana"
+    return {
+        "meeting_date": m_date,
+        "meeting_type": m_type,
+        "meeting_label": "Fin de semana" if is_weekend else "Vida y Ministerio",
+        "source_app": "Rahab",
+        "source_version": str(app_version or APP_VERSION)[:32],
+        "is_auto_sent": bool(is_auto_sent),
+        "items": clean_items,
+    }
+
+
+def send_baruc_timing_report(
+    domain: str,
+    plain_token: str,
+    payload: dict,
+) -> dict:
+    """
+    Envía el informe de tiempos mediante POST https://<dominio>/api/v1/rahab/timings
+    usando el token dedicado de informes. Solo permite HTTPS hacia la instancia configurada,
+    rechaza IPs privadas/locales y nunca sigue redirecciones a otro dominio.
+    """
+    try:
+        clean_domain = normalize_baruc_domain(domain)
+    except ValueError as e:
+        raise BarucError(str(e)) from e
+
+    token = clean_token(plain_token)
+    if not token:
+        raise BarucError("No hay un token de informes de Baruc configurado.")
+
+    if not isinstance(payload, dict) or not payload.get("items"):
+        raise BarucError("El informe de tiempos está vacío.")
+
+    _validate_public_dns(clean_domain)
+
+    url = f"https://{clean_domain}{BARUC_TIMINGS_ENDPOINT_PATH}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Cache-Control": "no-cache",
+        "User-Agent": USER_AGENT,
+    }
+
+    current_url = url
+    try:
+        for _ in range(3):
+            with requests.post(
+                current_url,
+                json=payload,
+                headers=headers,
+                timeout=BARUC_TIMEOUT,
+                stream=True,
+                allow_redirects=False,
+            ) as resp:
+                if resp.status_code in (307, 308):
+                    location = resp.headers.get("Location", "")
+                    if not location:
+                        raise BarucError("Redirección inválida del servidor de Baruc.")
+                    next_url = requests.compat.urljoin(current_url, location)
+                    if not _is_same_baruc_host(clean_domain, next_url):
+                        raise BarucError(
+                            "El servidor redirigió a un dominio diferente; envío cancelado por seguridad."
+                        )
+                    current_url = next_url
+                    continue
+
+                if resp.status_code in (401, 403):
+                    raise BarucError(
+                        "Token de informes inválido o la integración de Tiempos está desactivada en Baruc."
+                    )
+                if resp.status_code == 404:
+                    raise BarucError(
+                        f"No se encontró la API de informes de tiempos ({BARUC_TIMINGS_ENDPOINT_PATH}) en {clean_domain}."
+                    )
+                if resp.status_code == 429:
+                    raise BarucError(
+                        "Demasiados intentos hacia Baruc. Espera unos minutos antes de reintentar."
+                    )
+
+                chunks = []
+                total = 0
+                for chunk in resp.iter_content(chunk_size=16384):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_BARUC_BYTES:
+                        raise BarucError("La respuesta de Baruc excede el tamaño permitido.")
+                    chunks.append(chunk)
+                raw_text = b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
+
+                if resp.status_code not in (200, 201):
+                    detail = ""
+                    try:
+                        err_json = json.loads(raw_text)
+                        if isinstance(err_json, dict) and err_json.get("detail"):
+                            detail = f": {err_json['detail']}"
+                    except Exception:
+                        pass
+                    raise BarucError(f"Error HTTP {resp.status_code} al enviar el informe a Baruc{detail}")
+                break
+        else:
+            raise BarucError("Demasiadas redirecciones al enviar el informe a Baruc.")
+    except BarucError:
+        raise
+    except requests.exceptions.SSLError as e:
+        raise BarucError(
+            f"Error de certificado HTTPS al conectar con {clean_domain}."
+        ) from e
+    except requests.exceptions.Timeout as e:
+        raise BarucError(
+            f"Tiempo de espera agotado al enviar el informe a {clean_domain}."
+        ) from e
+    except requests.exceptions.RequestException as e:
+        raise BarucError(
+            f"No se pudo conectar con {clean_domain}. Comprueba tu conexión."
+        ) from e
+
+    try:
+        data = json.loads(raw_text)
+    except ValueError as e:
+        raise BarucError("La respuesta de Baruc al enviar el informe no es un JSON válido.") from e
+
+    if not isinstance(data, dict) or not data.get("ok"):
+        raise BarucError("Baruc no confirmó el guardado del informe.")
+    return data

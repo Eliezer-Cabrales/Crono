@@ -16,12 +16,15 @@ from PyQt6.QtGui import QIcon, QColor, QBrush, QFont
 
 from baruc_client import (
     BarucError,
+    DPAPI_TIMINGS_ENTROPY,
     build_assignments_from_baruc,
+    build_timing_report_payload,
     clean_token,
     enrich_assignments_with_baruc,
     fetch_baruc_schedule,
     normalize_baruc_domain,
     protect_token,
+    send_baruc_timing_report,
     unprotect_token,
 )
 from scraper import get_meeting_data
@@ -117,6 +120,45 @@ class BarucFetchThread(QThread):
             self.failed.emit("No se pudo completar la conexión con Baruc.")
         finally:
             self._plain_token = None
+
+
+class BarucReportThread(QThread):
+    """Envía el informe de tiempos a Baruc en segundo plano sin bloquear el cronómetro."""
+
+    finished_ok = pyqtSignal(dict, bool)
+    failed = pyqtSignal(str, bool)
+
+    def __init__(
+        self,
+        domain: str,
+        protected_token: str,
+        payload: dict,
+        is_auto: bool = False,
+    ):
+        super().__init__()
+        self.domain = domain
+        self._protected_token = protected_token
+        self.payload = payload
+        self.is_auto = is_auto
+
+    def run(self):
+        token = None
+        try:
+            token = unprotect_token(self._protected_token, entropy=DPAPI_TIMINGS_ENTROPY)
+            if not token:
+                self.failed.emit(
+                    "No se pudo leer el token de informes de Baruc. Vuelve a guardarlo en Ajustes.",
+                    self.is_auto,
+                )
+                return
+            res = send_baruc_timing_report(self.domain, token, self.payload)
+            self.finished_ok.emit(res, self.is_auto)
+        except BarucError as e:
+            self.failed.emit(str(e), self.is_auto)
+        except Exception:
+            self.failed.emit("No se pudo enviar el informe de tiempos a Baruc.", self.is_auto)
+        finally:
+            token = None
 
 
 class UpdateCheckThread(QThread):
@@ -389,10 +431,12 @@ class SettingsDialog(QDialog):
         baruc_enabled: bool = False,
         baruc_domain: str = "",
         baruc_token_dpapi: str = "",
+        baruc_timings_enabled: bool = False,
+        baruc_timings_token_dpapi: str = "",
     ):
         super().__init__(parent)
         self.setWindowTitle("Ajustes de Configuración")
-        self.setMinimumWidth(480)
+        self.setMinimumWidth(500)
 
         self.mode = current_mode
         self.target_idx = current_target_idx
@@ -404,6 +448,13 @@ class SettingsDialog(QDialog):
         self._clear_token_requested = False
         self.token_changed = False
         self.new_token_dpapi = baruc_token_dpapi
+
+        self.baruc_timings_enabled = baruc_timings_enabled
+        self._existing_timings_token_dpapi = baruc_timings_token_dpapi
+        self.has_existing_timings_token = bool(baruc_timings_token_dpapi)
+        self._clear_timings_token_requested = False
+        self.timings_token_changed = False
+        self.new_timings_token_dpapi = baruc_timings_token_dpapi
         self._test_thread: BarucFetchThread | None = None
 
         layout = QVBoxLayout()
@@ -496,6 +547,36 @@ class SettingsDialog(QDialog):
         self.baruc_test_status.setStyleSheet("font-size: 11px; color: #666666;")
         baruc_layout.addWidget(self.baruc_test_status)
 
+        # --- Subsección: Envío de informes de tiempos a la misma instancia de Baruc ---
+        self.chk_baruc_timings = QCheckBox(
+            "Enviar informes de tiempos a esta instancia de Baruc (botón manual y automático al finalizar)"
+        )
+        self.chk_baruc_timings.setChecked(baruc_timings_enabled)
+        self.chk_baruc_timings.toggled.connect(
+            lambda _checked: self._update_baruc_fields_state(self.chk_baruc.isChecked())
+        )
+        baruc_layout.addWidget(self.chk_baruc_timings)
+
+        timings_tok_row = QHBoxLayout()
+        timings_tok_lbl = QLabel("Token inf.:")
+        timings_tok_lbl.setMinimumWidth(65)
+        self.baruc_timings_token_input = QLineEdit()
+        self.baruc_timings_token_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.baruc_timings_token_input.setMaxLength(512)
+        timings_tok_row.addWidget(timings_tok_lbl)
+        timings_tok_row.addWidget(self.baruc_timings_token_input)
+        baruc_layout.addLayout(timings_tok_row)
+
+        timings_status_row = QHBoxLayout()
+        self.baruc_timings_token_status = QLabel()
+        self.baruc_timings_token_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.btn_clear_timings_token = QPushButton("Borrar token inf.")
+        self.btn_clear_timings_token.clicked.connect(self._request_clear_timings_token)
+        timings_status_row.addWidget(self.baruc_timings_token_status)
+        timings_status_row.addStretch()
+        timings_status_row.addWidget(self.btn_clear_timings_token)
+        baruc_layout.addLayout(timings_status_row)
+
         baruc_group.setLayout(baruc_layout)
         layout.addWidget(baruc_group)
 
@@ -547,6 +628,23 @@ class SettingsDialog(QDialog):
 
         self.btn_clear_token.setEnabled(has_active_saved)
 
+        has_timings_saved = self.has_existing_timings_token and not self._clear_timings_token_requested
+        if has_timings_saved:
+            self.baruc_timings_token_input.setPlaceholderText(
+                "Token de informes guardado (escribe uno nuevo solo para reemplazarlo)"
+            )
+            self.baruc_timings_token_status.setText("🔒 Token de informes protegido (Windows DPAPI)")
+            self.baruc_timings_token_status.setStyleSheet("font-size: 11px; color: #2E7D32;")
+        elif self._clear_timings_token_requested:
+            self.baruc_timings_token_input.setPlaceholderText("Introduce el token de informes (rahab_time_...)")
+            self.baruc_timings_token_status.setText("El token de informes se eliminará al guardar.")
+            self.baruc_timings_token_status.setStyleSheet("font-size: 11px; color: #D97706;")
+        else:
+            self.baruc_timings_token_input.setPlaceholderText("Token dedicado de informes (rahab_time_...)")
+            self.baruc_timings_token_status.setText("Sin token de informes configurado.")
+            self.baruc_timings_token_status.setStyleSheet("font-size: 11px; color: #666666;")
+        self.btn_clear_timings_token.setEnabled(has_timings_saved)
+
     def _update_baruc_fields_state(self, enabled: bool):
         self.baruc_domain_input.setEnabled(enabled)
         self.baruc_token_input.setEnabled(enabled)
@@ -554,10 +652,21 @@ class SettingsDialog(QDialog):
         has_active_saved = self.has_existing_token and not self._clear_token_requested
         self.btn_clear_token.setEnabled(has_active_saved)
 
+        self.chk_baruc_timings.setEnabled(enabled)
+        timings_on = enabled and self.chk_baruc_timings.isChecked()
+        self.baruc_timings_token_input.setEnabled(timings_on)
+        has_timings_saved = self.has_existing_timings_token and not self._clear_timings_token_requested
+        self.btn_clear_timings_token.setEnabled(has_timings_saved)
+
     def _request_clear_token(self):
         self._clear_token_requested = True
         self.baruc_token_input.clear()
         self.baruc_test_status.setText("")
+        self._refresh_token_status_ui()
+
+    def _request_clear_timings_token(self):
+        self._clear_timings_token_requested = True
+        self.baruc_timings_token_input.clear()
         self._refresh_token_status_ui()
 
     def _stop_test_thread(self):
@@ -616,11 +725,13 @@ class SettingsDialog(QDialog):
     def reject(self):
         self._stop_test_thread()
         self.baruc_token_input.clear()
+        self.baruc_timings_token_input.clear()
         super().reject()
 
     def closeEvent(self, event):
         self._stop_test_thread()
         self.baruc_token_input.clear()
+        self.baruc_timings_token_input.clear()
         super().closeEvent(event)
 
     def save_and_close(self):
@@ -673,10 +784,45 @@ class SettingsDialog(QDialog):
             self.new_token_dpapi = ""
             self.token_changed = True
 
+        baruc_timings_enabled = baruc_enabled and self.chk_baruc_timings.isChecked()
+        raw_new_timings_token = clean_token(self.baruc_timings_token_input.text())
+        has_timings_token_after_save = bool(raw_new_timings_token) or (
+            self.has_existing_timings_token and not self._clear_timings_token_requested
+        )
+        if baruc_timings_enabled and not has_timings_token_after_save:
+            QMessageBox.warning(
+                self,
+                "Token de informes requerido",
+                "Para activar el envío de informes de tiempos a Baruc debes introducir el token dedicado (rahab_time_...).",
+            )
+            self.baruc_timings_token_input.setFocus()
+            return
+
+        if raw_new_timings_token:
+            try:
+                self.new_timings_token_dpapi = protect_token(
+                    raw_new_timings_token,
+                    entropy=DPAPI_TIMINGS_ENTROPY,
+                )
+                self.timings_token_changed = True
+            except Exception as e:
+                QMessageBox.critical(
+                    self,
+                    "Error al proteger el token de informes",
+                    f"No se pudo guardar el token de informes de forma segura:\n{e}",
+                )
+                return
+            finally:
+                self.baruc_timings_token_input.clear()
+        elif self._clear_timings_token_requested:
+            self.new_timings_token_dpapi = ""
+            self.timings_token_changed = True
+
         self.mode = "Regresiva" if self.radio_reg.isChecked() else "Progresiva"
         self.target_idx = self.combo.currentIndex()
         self.baruc_enabled = baruc_enabled
         self.baruc_domain = normalized_domain
+        self.baruc_timings_enabled = baruc_timings_enabled
         self.accept()
 
 
@@ -694,6 +840,10 @@ class StopwatchApp(QWidget):
         self.baruc_enabled = False
         self.baruc_domain = ""
         self.baruc_token_dpapi = ""
+        self.baruc_timings_enabled = False
+        self.baruc_timings_token_dpapi = ""
+        self.is_weekend_session = datetime.now().weekday() in (5, 6)
+        self._last_auto_report_fingerprint = None
 
         self.is_running = False
         self.is_msg_visible = False
@@ -715,6 +865,7 @@ class StopwatchApp(QWidget):
         self.assignments = []
         self.scraper_thread = None
         self.baruc_fetch_thread = None
+        self.baruc_report_thread = None
         self.update_check_thread = None
         self.update_download_thread = None
         self.update_progress_dialog = None
@@ -930,6 +1081,8 @@ class StopwatchApp(QWidget):
             built_assignments = enrich_assignments_with_baruc(built_assignments, baruc_data)
 
         self.assignments = built_assignments
+        self.is_weekend_session = bool(is_weekend)
+        self._last_auto_report_fingerprint = None
 
         self.refresh_table()
         if self.assignments:
@@ -1117,6 +1270,7 @@ class StopwatchApp(QWidget):
         for thread in (
             self.scraper_thread,
             self.baruc_fetch_thread,
+            self.baruc_report_thread,
             self.update_check_thread,
             self.update_download_thread,
         ):
@@ -1160,6 +1314,12 @@ class StopwatchApp(QWidget):
                         token_dpapi = data.get("baruc_token_dpapi", "")
                         if isinstance(token_dpapi, str) and token_dpapi.strip():
                             self.baruc_token_dpapi = token_dpapi.strip()
+                        timings_enabled = data.get("baruc_timings_enabled", False)
+                        if isinstance(timings_enabled, bool):
+                            self.baruc_timings_enabled = timings_enabled
+                        timings_token_dpapi = data.get("baruc_timings_token_dpapi", "")
+                        if isinstance(timings_token_dpapi, str) and timings_token_dpapi.strip():
+                            self.baruc_timings_token_dpapi = timings_token_dpapi.strip()
                     break
                 except Exception:
                     pass
@@ -1175,6 +1335,8 @@ class StopwatchApp(QWidget):
             "baruc_enabled": self.baruc_enabled,
             "baruc_domain": self.baruc_domain,
             "baruc_token_dpapi": self.baruc_token_dpapi,
+            "baruc_timings_enabled": self.baruc_timings_enabled,
+            "baruc_timings_token_dpapi": self.baruc_timings_token_dpapi,
         }
         tmp_path = self.config_file + ".tmp"
         try:
@@ -1307,11 +1469,20 @@ class StopwatchApp(QWidget):
         btn_screen.setMinimumHeight(40)
         btn_screen.clicked.connect(self.open_second_screen)
 
+        self.btn_send_baruc_report = QPushButton("📤 Enviar informe a Baruc")
+        self.btn_send_baruc_report.setMinimumHeight(38)
+        self.btn_send_baruc_report.setToolTip(
+            "Enviar manualmente los tiempos medidos de esta reunión al Área Ancianos de Baruc"
+        )
+        self.btn_send_baruc_report.clicked.connect(self.send_report_manual)
+        self.btn_send_baruc_report.setVisible(self._can_send_baruc_report())
+
         right_panel.addWidget(self.btn_toggle)
         right_panel.addWidget(self.btn_edit_time)
         right_panel.addWidget(btn_reset)
         right_panel.addSpacing(12)
         right_panel.addWidget(btn_screen)
+        right_panel.addWidget(self.btn_send_baruc_report)
 
         msg_group = QGroupBox("Mensaje para el discursante")
         msg_layout = QVBoxLayout()
@@ -1470,6 +1641,8 @@ class StopwatchApp(QWidget):
             if start_now and not self.is_running:
                 self.table.selectRow(row)
                 self.toggle()
+            elif not self.is_running:
+                self._maybe_auto_send_report()
 
     def add_slot(self):
         dialog = AddEditDialog(self, baruc_enabled=self.baruc_enabled)
@@ -1587,6 +1760,8 @@ class StopwatchApp(QWidget):
             baruc_enabled=self.baruc_enabled,
             baruc_domain=self.baruc_domain,
             baruc_token_dpapi=self.baruc_token_dpapi,
+            baruc_timings_enabled=self.baruc_timings_enabled,
+            baruc_timings_token_dpapi=self.baruc_timings_token_dpapi,
         )
         if dialog.exec():
             self.timer_mode = dialog.mode
@@ -1595,10 +1770,14 @@ class StopwatchApp(QWidget):
             self.baruc_domain = dialog.baruc_domain
             if dialog.token_changed:
                 self.baruc_token_dpapi = dialog.new_token_dpapi
+            self.baruc_timings_enabled = dialog.baruc_timings_enabled
+            if dialog.timings_token_changed:
+                self.baruc_timings_token_dpapi = dialog.new_timings_token_dpapi
 
             self.save_config()
 
             self.btn_refresh_baruc.setVisible(self.baruc_enabled)
+            self.btn_send_baruc_report.setVisible(self._can_send_baruc_report())
 
             selected_row = self.table.currentRow()
             if self.baruc_enabled and self.width() < 960:
@@ -1678,6 +1857,137 @@ class StopwatchApp(QWidget):
             self.time_elapsed = 0.0
         self.update_interfaces()
 
+    def _can_send_baruc_report(self) -> bool:
+        return bool(
+            self.baruc_enabled
+            and self.baruc_timings_enabled
+            and self.baruc_domain
+            and self.baruc_timings_token_dpapi
+        )
+
+    def _all_blocks_timed(self) -> bool:
+        return bool(self.assignments) and all(
+            float(a.get("actual_seconds", 0.0)) > 0.0 for a in self.assignments
+        )
+
+    def _report_fingerprint(self) -> tuple:
+        return tuple(
+            (str(a.get("title") or ""), int(round(float(a.get("actual_seconds", 0.0)))))
+            for a in self.assignments
+        )
+
+    def _maybe_auto_send_report(self):
+        if self.is_running or not self._can_send_baruc_report() or not self._all_blocks_timed():
+            return
+        fp = self._report_fingerprint()
+        if fp == self._last_auto_report_fingerprint:
+            return
+        self._last_auto_report_fingerprint = fp
+        self._send_report_to_baruc(is_auto=True)
+
+    def send_report_manual(self):
+        if not self._can_send_baruc_report():
+            self._show_plain_message(
+                QMessageBox.Icon.Warning,
+                "Conexión con Baruc no configurada",
+                "Activa la conexión con Baruc y configura el token de informes en ⚙ Ajustes.",
+            )
+            return
+        if self.is_running:
+            QMessageBox.warning(
+                self,
+                "Cronómetro en marcha",
+                "Detén el cronómetro antes de enviar el informe a Baruc.",
+            )
+            return
+        if not self.assignments:
+            QMessageBox.information(self, "Sin asignaciones", "No hay bloques en la lista para enviar.")
+            return
+
+        missing = sum(1 for a in self.assignments if float(a.get("actual_seconds", 0.0)) <= 0.0)
+        if missing > 0:
+            reply = QMessageBox.question(
+                self,
+                "Enviar informe parcial a Baruc",
+                f"Todavía hay {missing} bloque(s) sin tiempo registrado.\n\n¿Deseas enviar el informe a Baruc de todas formas?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        self._last_auto_report_fingerprint = self._report_fingerprint()
+        self._send_report_to_baruc(is_auto=False)
+
+    def _send_report_to_baruc(self, is_auto: bool = False):
+        if self.baruc_report_thread and self.baruc_report_thread.isRunning():
+            return
+        try:
+            payload = build_timing_report_payload(
+                self.assignments,
+                is_weekend=self.is_weekend_session,
+                is_auto_sent=is_auto,
+                app_version=APP_VERSION,
+            )
+        except BarucError as e:
+            if not is_auto:
+                self._show_plain_message(QMessageBox.Icon.Warning, "Error al preparar informe", str(e))
+            return
+
+        self.btn_send_baruc_report.setEnabled(False)
+        self.btn_send_baruc_report.setText("⏳ Enviando informe...")
+        self.sync_status_label.setText(
+            "Enviando informe automático de tiempos a Baruc..."
+            if is_auto
+            else "Enviando informe de tiempos a Baruc..."
+        )
+        self.sync_status_label.setStyleSheet("font-size: 11px; color: #666666;")
+
+        self.baruc_report_thread = BarucReportThread(
+            domain=self.baruc_domain,
+            protected_token=self.baruc_timings_token_dpapi,
+            payload=payload,
+            is_auto=is_auto,
+        )
+        self.baruc_report_thread.finished_ok.connect(self._on_baruc_report_ok)
+        self.baruc_report_thread.failed.connect(self._on_baruc_report_failed)
+        self.baruc_report_thread.start()
+
+    def _on_baruc_report_ok(self, res: dict, is_auto: bool):
+        self.btn_send_baruc_report.setEnabled(True)
+        self.btn_send_baruc_report.setText("📤 Enviar informe a Baruc")
+        now_str = datetime.now().strftime("%H:%M:%S")
+        count = int(res.get("items_count") or len(self.assignments))
+        over = int(res.get("overtime_count") or 0)
+        tag = "automáticamente " if is_auto else ""
+        self.sync_status_label.setText(
+            f"✓ Informe enviado {tag}a Baruc ({count} partes · {over} excedidas · {now_str})."
+        )
+        self.sync_status_label.setStyleSheet("font-size: 11px; color: #2E7D32;")
+        if not is_auto:
+            self._show_plain_message(
+                QMessageBox.Icon.Information,
+                "Informe enviado a Baruc",
+                f"El informe de tiempos se ha guardado correctamente en el Área Ancianos de Baruc.\n\n"
+                f"• Partes enviadas: {count}\n"
+                f"• Partes que superaron el tiempo: {over}",
+            )
+
+    def _on_baruc_report_failed(self, error_msg: str, is_auto: bool):
+        self.btn_send_baruc_report.setEnabled(True)
+        self.btn_send_baruc_report.setText("📤 Enviar informe a Baruc")
+        if is_auto:
+            # Permitir reintento posterior si falló el envío automático
+            self._last_auto_report_fingerprint = None
+        self.sync_status_label.setText(f"Baruc (informe): {error_msg}")
+        self.sync_status_label.setStyleSheet("font-size: 11px; color: #D9534F;")
+        if not is_auto:
+            self._show_plain_message(
+                QMessageBox.Icon.Warning,
+                "No se pudo enviar el informe a Baruc",
+                f"Error al enviar los tiempos a Baruc:\n\n{error_msg}",
+            )
+
     def toggle(self):
         if self.is_running:
             self.is_running = False
@@ -1687,6 +1997,8 @@ class StopwatchApp(QWidget):
             next_row = self.active_row_index + 1
             if 0 <= next_row < self.table.rowCount():
                 self.table.selectRow(next_row)
+
+            self._maybe_auto_send_report()
 
         else:
             row = self.table.currentRow()

@@ -1,5 +1,5 @@
 {
-  "version": "2.2.2",
-  "notes": "Mejoras de seguridad y estabilidad en cronometro y actualizador",
-  "sha256": "cfb71cc6afa418e590c5b779dfd6a86d4e70b1dd52c05876a844370dcc77629a"
+  "version": "2.3.0",
+  "notes": "Integración Baruc",
+  "sha256": "a5973bb6c4b8b02e76d01cf9323f4067797ac1f4a4ee27f71cded2ff9ce970ab"
 }
