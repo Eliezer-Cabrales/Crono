@@ -491,7 +491,7 @@ class SettingsDialog(QDialog):
         layout.addWidget(screen_group)
 
         # --- Conexión con Baruc ---
-        baruc_group = QGroupBox("Conexión con Baruc (Tablón de anuncios)")
+        baruc_group = QGroupBox("Conexión con Baruc")
         baruc_layout = QVBoxLayout()
 
         self.chk_baruc = QCheckBox("Activar conexión con Baruc (mostrar participantes y modalidad)")
@@ -734,19 +734,31 @@ class SettingsDialog(QDialog):
         self.baruc_timings_token_input.clear()
         super().closeEvent(event)
 
+    def _show_plain_alert(self, icon: QMessageBox.Icon, title: str, text: str):
+        box = QMessageBox(self)
+        box.setIcon(icon)
+        box.setWindowTitle(title)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(text)
+        box.setStandardButtons(QMessageBox.StandardButton.Ok)
+        box.exec()
+
     def save_and_close(self):
         self._stop_test_thread()
 
         baruc_enabled = self.chk_baruc.isChecked()
         raw_domain = self.baruc_domain_input.text().strip()
         raw_new_token = clean_token(self.baruc_token_input.text())
+        baruc_timings_enabled = baruc_enabled and self.chk_baruc_timings.isChecked()
+        raw_new_timings_token = clean_token(self.baruc_timings_token_input.text())
 
+        # 1. Validar todos los campos ANTES de cifrar o limpiar ninguna caja de texto
         normalized_domain = ""
         if baruc_enabled:
             try:
                 normalized_domain = normalize_baruc_domain(raw_domain)
             except ValueError as e:
-                QMessageBox.warning(self, "Dominio de Baruc", str(e))
+                self._show_plain_alert(QMessageBox.Icon.Warning, "Dominio de Baruc", str(e))
                 self.baruc_domain_input.setFocus()
                 return
         elif raw_domain:
@@ -759,61 +771,67 @@ class SettingsDialog(QDialog):
             self.has_existing_token and not self._clear_token_requested
         )
         if baruc_enabled and not has_token_after_save:
-            QMessageBox.warning(
-                self,
+            self._show_plain_alert(
+                QMessageBox.Icon.Warning,
                 "Token de Baruc requerido",
                 "Para activar la conexión con Baruc debes introducir el token de acceso.",
             )
             self.baruc_token_input.setFocus()
             return
 
-        if raw_new_token:
-            try:
-                self.new_token_dpapi = protect_token(raw_new_token)
-                self.token_changed = True
-            except Exception as e:
-                QMessageBox.critical(
-                    self,
-                    "Error al proteger el token",
-                    f"No se pudo guardar el token de forma segura:\n{e}",
-                )
-                return
-            finally:
-                self.baruc_token_input.clear()
-        elif self._clear_token_requested:
-            self.new_token_dpapi = ""
-            self.token_changed = True
-
-        baruc_timings_enabled = baruc_enabled and self.chk_baruc_timings.isChecked()
-        raw_new_timings_token = clean_token(self.baruc_timings_token_input.text())
         has_timings_token_after_save = bool(raw_new_timings_token) or (
             self.has_existing_timings_token and not self._clear_timings_token_requested
         )
         if baruc_timings_enabled and not has_timings_token_after_save:
-            QMessageBox.warning(
-                self,
+            self._show_plain_alert(
+                QMessageBox.Icon.Warning,
                 "Token de informes requerido",
                 "Para activar el envío de informes de tiempos a Baruc debes introducir el token dedicado (rahab_time_...).",
             )
             self.baruc_timings_token_input.setFocus()
             return
 
+        # 2. Cifrar nuevos tokens antes de modificar estado
+        protected_main = None
+        if raw_new_token:
+            try:
+                protected_main = protect_token(raw_new_token)
+            except Exception as e:
+                self._show_plain_alert(
+                    QMessageBox.Icon.Critical,
+                    "Error al proteger el token",
+                    f"No se pudo guardar el token de forma segura:\n{e}",
+                )
+                return
+
+        protected_timings = None
         if raw_new_timings_token:
             try:
-                self.new_timings_token_dpapi = protect_token(
+                protected_timings = protect_token(
                     raw_new_timings_token,
                     entropy=DPAPI_TIMINGS_ENTROPY,
                 )
-                self.timings_token_changed = True
             except Exception as e:
-                QMessageBox.critical(
-                    self,
+                self._show_plain_alert(
+                    QMessageBox.Icon.Critical,
                     "Error al proteger el token de informes",
                     f"No se pudo guardar el token de informes de forma segura:\n{e}",
                 )
                 return
-            finally:
-                self.baruc_timings_token_input.clear()
+
+        # 3. Aplicar cambios y limpiar campos sensibles
+        if protected_main is not None:
+            self.new_token_dpapi = protected_main
+            self.token_changed = True
+            self.baruc_token_input.clear()
+        elif self._clear_token_requested:
+            self.new_token_dpapi = ""
+            self.token_changed = True
+
+        if protected_timings is not None:
+            self.new_timings_token_dpapi = protected_timings
+            self.timings_token_changed = True
+            self.baruc_timings_token_input.clear()
         elif self._clear_timings_token_requested:
             self.new_timings_token_dpapi = ""
             self.timings_token_changed = True
@@ -1267,6 +1285,24 @@ class StopwatchApp(QWidget):
         )
 
     def closeEvent(self, event):
+        if self.baruc_report_thread and self.baruc_report_thread.isRunning():
+            wait_dlg = QProgressDialog(
+                "Finalizando envío del informe de tiempos a Baruc...",
+                None,
+                0,
+                0,
+                self,
+            )
+            wait_dlg.setWindowTitle("Enviando informe")
+            wait_dlg.setWindowModality(Qt.WindowModality.ApplicationModal)
+            wait_dlg.setMinimumDuration(0)
+            wait_dlg.show()
+            deadline = time.monotonic() + 12.0
+            while self.baruc_report_thread.isRunning() and time.monotonic() < deadline:
+                QApplication.processEvents()
+                self.baruc_report_thread.wait(50)
+            wait_dlg.close()
+
         for thread in (
             self.scraper_thread,
             self.baruc_fetch_thread,
@@ -1957,8 +1993,16 @@ class StopwatchApp(QWidget):
         self.btn_send_baruc_report.setEnabled(True)
         self.btn_send_baruc_report.setText("📤 Enviar informe a Baruc")
         now_str = datetime.now().strftime("%H:%M:%S")
-        count = int(res.get("items_count") or len(self.assignments))
-        over = int(res.get("overtime_count") or 0)
+        raw_count = res.get("items_count") if isinstance(res, dict) else None
+        raw_over = res.get("overtime_count") if isinstance(res, dict) else None
+        try:
+            count = int(raw_count) if raw_count is not None else len(self.assignments)
+        except (ValueError, TypeError):
+            count = len(self.assignments)
+        try:
+            over = int(raw_over) if raw_over is not None else 0
+        except (ValueError, TypeError):
+            over = 0
         tag = "automáticamente " if is_auto else ""
         self.sync_status_label.setText(
             f"✓ Informe enviado {tag}a Baruc ({count} partes · {over} excedidas · {now_str})."
@@ -1976,9 +2020,8 @@ class StopwatchApp(QWidget):
     def _on_baruc_report_failed(self, error_msg: str, is_auto: bool):
         self.btn_send_baruc_report.setEnabled(True)
         self.btn_send_baruc_report.setText("📤 Enviar informe a Baruc")
-        if is_auto:
-            # Permitir reintento posterior si falló el envío automático
-            self._last_auto_report_fingerprint = None
+        # Permitir reintento posterior si falló el envío (manual o automático)
+        self._last_auto_report_fingerprint = None
         self.sync_status_label.setText(f"Baruc (informe): {error_msg}")
         self.sync_status_label.setStyleSheet("font-size: 11px; color: #D9534F;")
         if not is_auto:

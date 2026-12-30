@@ -1,5 +1,5 @@
 {
-  "version": "2.3.0",
-  "notes": "Integración Baruc",
-  "sha256": "a5973bb6c4b8b02e76d01cf9323f4067797ac1f4a4ee27f71cded2ff9ce970ab"
+  "version": "2.3.1",
+  "notes": "Ajustes de informes Baruc, cierre seguro al enviar y limpieza del repositorio",
+  "sha256": "a8b6ce020cb913dc7a89848a7a1002647184cf39e1d3abed54b5bec5eb1b5941"
 }

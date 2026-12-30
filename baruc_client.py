@@ -1,4 +1,4 @@
-"""Cliente seguro para la API de Baruc (tablón de anuncios) y cifrado DPAPI del token."""
+"""Cliente seguro para la API de Baruc y cifrado DPAPI del token."""
 
 import base64
 import ctypes
@@ -753,6 +753,20 @@ def send_baruc_timing_report(
                 stream=True,
                 allow_redirects=False,
             ) as resp:
+                if resp.status_code in (301, 302, 303):
+                    location = resp.headers.get("Location", "")
+                    next_url = requests.compat.urljoin(current_url, location) if location else ""
+                    next_host = (urlparse(next_url).hostname or "").lower() if next_url else ""
+                    if next_host and next_host != clean_domain and _is_same_baruc_host(clean_domain, next_url):
+                        raise BarucError(
+                            f"El dominio redirige (HTTP {resp.status_code}) a {next_host}. "
+                            f"Configura '{next_host}' en Ajustes para enviar informes."
+                        )
+                    raise BarucError(
+                        f"El servidor respondió con redirección HTTP {resp.status_code} en POST. "
+                        f"Comprueba el dominio configurado en Ajustes."
+                    )
+
                 if resp.status_code in (307, 308):
                     location = resp.headers.get("Location", "")
                     if not location:
@@ -793,8 +807,21 @@ def send_baruc_timing_report(
                     detail = ""
                     try:
                         err_json = json.loads(raw_text)
-                        if isinstance(err_json, dict) and err_json.get("detail"):
-                            detail = f": {err_json['detail']}"
+                        if isinstance(err_json, dict) and err_json.get("detail") is not None:
+                            raw_detail = err_json["detail"]
+                            if isinstance(raw_detail, list):
+                                parts = []
+                                for entry in raw_detail[:3]:
+                                    if isinstance(entry, dict) and entry.get("msg"):
+                                        parts.append(str(entry["msg"]))
+                                    else:
+                                        parts.append(str(entry))
+                                detail_str = "; ".join(parts)
+                            else:
+                                detail_str = str(raw_detail)
+                            detail_str = " ".join(detail_str.split())[:250]
+                            if detail_str:
+                                detail = f": {detail_str}"
                     except Exception:
                         pass
                     raise BarucError(f"Error HTTP {resp.status_code} al enviar el informe a Baruc{detail}")

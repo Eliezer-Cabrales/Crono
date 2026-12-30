@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+build/
+dist/
+version_info.txt
+rahab_config.json
+rahab_config.json.tmp
+SECURITY_REPORT.md
