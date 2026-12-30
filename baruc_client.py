@@ -230,9 +230,17 @@ def _is_same_baruc_host(expected_domain: str, candidate_url: str) -> bool:
         return False
     if parsed.scheme != "https":
         return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port not in (None, 443):
+        return False
     host = (parsed.hostname or "").lower().rstrip(".")
     expected = expected_domain.lower().rstrip(".")
-    return host == expected or host == f"www.{expected}" or f"www.{host}" == expected
+    return bool(host) and (host == expected or host == f"www.{expected}" or f"www.{host}" == expected)
 
 
 def _validate_public_dns(domain: str) -> None:
@@ -317,6 +325,8 @@ def fetch_baruc_schedule(
                         raise BarucError(
                             "El servidor redirigió a un dominio diferente; conexión cancelada por seguridad."
                         )
+                    next_host = (urlparse(next_url).hostname or "").lower().rstrip(".")
+                    _validate_public_dns(next_host)
                     current_url = next_url
                     current_params = None
                     continue
@@ -776,6 +786,8 @@ def send_baruc_timing_report(
                         raise BarucError(
                             "El servidor redirigió a un dominio diferente; envío cancelado por seguridad."
                         )
+                    next_host = (urlparse(next_url).hostname or "").lower().rstrip(".")
+                    _validate_public_dns(next_host)
                     current_url = next_url
                     continue
 

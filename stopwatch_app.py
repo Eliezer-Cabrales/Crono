@@ -43,6 +43,29 @@ def _resource_path(filename: str) -> str:
     return filename
 
 
+_DETACHED_THREADS: set[QThread] = set()
+
+
+def _detach_running_thread(thread: QThread | None, wait_ms: int = 1200) -> None:
+    """Desconecta señales y evita que Qt aborte destruyendo un QThread bloqueado en red."""
+    if not thread or not thread.isRunning():
+        return
+    for sig_name in ("finished_ok", "failed", "data_fetched", "progress"):
+        sig = getattr(thread, sig_name, None)
+        if sig is not None:
+            try:
+                sig.disconnect()
+            except Exception:
+                pass
+    thread.quit()
+    if not thread.wait(wait_ms) and thread.isRunning():
+        _DETACHED_THREADS.add(thread)
+        try:
+            thread.finished.connect(lambda t=thread: _DETACHED_THREADS.discard(t))
+        except Exception:
+            pass
+
+
 class ScraperThread(QThread):
     # (jw_data, is_weekend, jw_success, is_manual, baruc_data_or_none, baruc_error_msg)
     data_fetched = pyqtSignal(list, bool, bool, bool, object, str)
@@ -671,8 +694,8 @@ class SettingsDialog(QDialog):
 
     def _stop_test_thread(self):
         if self._test_thread and self._test_thread.isRunning():
-            self._test_thread.quit()
-            self._test_thread.wait(1500)
+            _detach_running_thread(self._test_thread, wait_ms=1500)
+            self._test_thread = None
 
     def _test_baruc_connection(self):
         if self._test_thread and self._test_thread.isRunning():
@@ -862,6 +885,7 @@ class StopwatchApp(QWidget):
         self.baruc_timings_token_dpapi = ""
         self.is_weekend_session = datetime.now().weekday() in (5, 6)
         self._last_auto_report_fingerprint = None
+        self._pending_auto_resend = False
 
         self.is_running = False
         self.is_msg_visible = False
@@ -950,6 +974,14 @@ class StopwatchApp(QWidget):
     def start_baruc_enrich_only(self, is_manual: bool = False):
         """Enriquece en segundo plano las asignaciones actuales desde Baruc sin parar el cronómetro ni borrar tiempos."""
         if not self.baruc_enabled:
+            return
+        if self.is_weekend_session:
+            if is_manual:
+                self._show_plain_message(
+                    QMessageBox.Icon.Information,
+                    "Reunión de fin de semana",
+                    "En la reunión de fin de semana (Discurso Público y Atalaya) no se sincronizan participantes de Vida y Ministerio.",
+                )
             return
         if not self.baruc_domain or not self.baruc_token_dpapi:
             if is_manual:
@@ -1101,6 +1133,8 @@ class StopwatchApp(QWidget):
         self.assignments = built_assignments
         self.is_weekend_session = bool(is_weekend)
         self._last_auto_report_fingerprint = None
+        self._pending_auto_resend = False
+        self.btn_refresh_baruc.setVisible(self.baruc_enabled and not self.is_weekend_session)
 
         self.refresh_table()
         if self.assignments:
@@ -1310,9 +1344,7 @@ class StopwatchApp(QWidget):
             self.update_check_thread,
             self.update_download_thread,
         ):
-            if thread and thread.isRunning():
-                thread.quit()
-                thread.wait(1000)
+            _detach_running_thread(thread, wait_ms=1000)
         if self.display_window and self.display_window.isVisible():
             self.display_window.close()
         event.accept()
@@ -1433,7 +1465,7 @@ class StopwatchApp(QWidget):
             "Actualizar solo participantes y modalidad (Presencial/Zoom) desde Baruc sin parar el cronómetro ni perder tiempos"
         )
         self.btn_refresh_baruc.clicked.connect(lambda: self.start_baruc_enrich_only(is_manual=True))
-        self.btn_refresh_baruc.setVisible(self.baruc_enabled)
+        self.btn_refresh_baruc.setVisible(self.baruc_enabled and not self.is_weekend_session)
         assignments_header.addWidget(self.btn_refresh_baruc)
 
         self.btn_refresh = QPushButton("↻ Actualizar")
@@ -1812,7 +1844,7 @@ class StopwatchApp(QWidget):
 
             self.save_config()
 
-            self.btn_refresh_baruc.setVisible(self.baruc_enabled)
+            self.btn_refresh_baruc.setVisible(self.baruc_enabled and not self.is_weekend_session)
             self.btn_send_baruc_report.setVisible(self._can_send_baruc_report())
 
             selected_row = self.table.currentRow()
@@ -1846,7 +1878,8 @@ class StopwatchApp(QWidget):
             if self.baruc_enabled and baruc_config_changed:
                 has_recorded_times = any(a.get("actual_seconds", 0.0) > 0 for a in self.assignments)
                 if self.is_running or has_recorded_times:
-                    self.start_baruc_enrich_only()
+                    if not self.is_weekend_session:
+                        self.start_baruc_enrich_only()
                 else:
                     self.start_fetch_assignments(is_manual=False)
             elif not self.baruc_enabled and prev_baruc_enabled:
@@ -1918,8 +1951,12 @@ class StopwatchApp(QWidget):
         fp = self._report_fingerprint()
         if fp == self._last_auto_report_fingerprint:
             return
-        self._last_auto_report_fingerprint = fp
-        self._send_report_to_baruc(is_auto=True)
+        if self.baruc_report_thread and self.baruc_report_thread.isRunning():
+            # Hay un envío previo en curso: encolar reenvío automático cuando termine
+            self._pending_auto_resend = True
+            return
+        if self._send_report_to_baruc(is_auto=True):
+            self._last_auto_report_fingerprint = fp
 
     def send_report_manual(self):
         if not self._can_send_baruc_report():
@@ -1952,12 +1989,13 @@ class StopwatchApp(QWidget):
             if reply != QMessageBox.StandardButton.Yes:
                 return
 
-        self._last_auto_report_fingerprint = self._report_fingerprint()
-        self._send_report_to_baruc(is_auto=False)
+        fp = self._report_fingerprint()
+        if self._send_report_to_baruc(is_auto=False):
+            self._last_auto_report_fingerprint = fp
 
-    def _send_report_to_baruc(self, is_auto: bool = False):
+    def _send_report_to_baruc(self, is_auto: bool = False) -> bool:
         if self.baruc_report_thread and self.baruc_report_thread.isRunning():
-            return
+            return False
         try:
             payload = build_timing_report_payload(
                 self.assignments,
@@ -1968,7 +2006,7 @@ class StopwatchApp(QWidget):
         except BarucError as e:
             if not is_auto:
                 self._show_plain_message(QMessageBox.Icon.Warning, "Error al preparar informe", str(e))
-            return
+            return False
 
         self.btn_send_baruc_report.setEnabled(False)
         self.btn_send_baruc_report.setText("⏳ Enviando informe...")
@@ -1988,6 +2026,7 @@ class StopwatchApp(QWidget):
         self.baruc_report_thread.finished_ok.connect(self._on_baruc_report_ok)
         self.baruc_report_thread.failed.connect(self._on_baruc_report_failed)
         self.baruc_report_thread.start()
+        return True
 
     def _on_baruc_report_ok(self, res: dict, is_auto: bool):
         self.btn_send_baruc_report.setEnabled(True)
@@ -2016,6 +2055,9 @@ class StopwatchApp(QWidget):
                 f"• Partes enviadas: {count}\n"
                 f"• Partes que superaron el tiempo: {over}",
             )
+        if self._pending_auto_resend:
+            self._pending_auto_resend = False
+            self._maybe_auto_send_report()
 
     def _on_baruc_report_failed(self, error_msg: str, is_auto: bool):
         self.btn_send_baruc_report.setEnabled(True)
@@ -2030,6 +2072,9 @@ class StopwatchApp(QWidget):
                 "No se pudo enviar el informe a Baruc",
                 f"Error al enviar los tiempos a Baruc:\n\n{error_msg}",
             )
+        if self._pending_auto_resend:
+            self._pending_auto_resend = False
+            self._maybe_auto_send_report()
 
     def toggle(self):
         if self.is_running:
