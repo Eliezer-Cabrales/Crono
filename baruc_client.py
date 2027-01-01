@@ -19,8 +19,10 @@ from version import APP_VERSION, REPO_URL
 BARUC_TIMEOUT = 10
 MAX_BARUC_BYTES = 2 * 1024 * 1024  # 2 MB
 BARUC_ENDPOINT_PATH = "/api/v1/rahab"
+BARUC_PROGRAM_ENDPOINT_PATH = "/api/v1/rahab/program"
 BARUC_TIMINGS_ENDPOINT_PATH = "/api/v1/rahab/timings"
 DPAPI_ENTROPY = b"Rahab-Baruc-Token-v1"
+DPAPI_PROGRAM_ENTROPY = b"Rahab-Baruc-Program-Token-v1"
 DPAPI_TIMINGS_ENTROPY = b"Rahab-Baruc-Timings-Token-v1"
 CRYPTPROTECT_UI_FORBIDDEN = 0x01
 
@@ -269,13 +271,14 @@ def _validate_public_dns(domain: str) -> None:
             )
 
 
-def fetch_baruc_schedule(
+def _fetch_baruc_json(
     domain: str,
     plain_token: str,
+    endpoint_path: str,
     date_ref: str | None = None,
 ) -> dict:
     """
-    Consulta GET https://<dominio>/api/v1/rahab con Authorization: Bearer <token>.
+    Consulta GET https://<dominio><endpoint_path> con Authorization: Bearer <token>.
     Maneja redirecciones solo dentro del mismo dominio HTTPS para evitar fugas del token.
     """
     try:
@@ -289,7 +292,7 @@ def fetch_baruc_schedule(
 
     _validate_public_dns(clean_domain)
 
-    url = f"https://{clean_domain}{BARUC_ENDPOINT_PATH}"
+    url = f"https://{clean_domain}{endpoint_path}"
     params = {}
     if date_ref:
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(date_ref)):
@@ -332,10 +335,10 @@ def fetch_baruc_schedule(
                     continue
 
                 if resp.status_code in (401, 403):
-                    raise BarucError("Token inválido o sin permiso en Baruc.")
+                    raise BarucError("Token inválido o servicio desactivado en Baruc.")
                 if resp.status_code == 404:
                     raise BarucError(
-                        f"No se encontró la API de Rahab ({BARUC_ENDPOINT_PATH}) en {clean_domain}."
+                        f"No se encontró la API ({endpoint_path}) en {clean_domain}."
                     )
                 if resp.status_code != 200:
                     raise BarucError(
@@ -377,10 +380,63 @@ def fetch_baruc_schedule(
     except ValueError as e:
         raise BarucError("La respuesta de Baruc no es un JSON válido.") from e
 
-    if not isinstance(data, dict) or not isinstance(data.get("assignments"), list):
+    if not isinstance(data, dict):
         raise BarucError("Formato de respuesta inesperado desde Baruc.")
 
     return data
+
+
+def fetch_baruc_schedule(
+    domain: str,
+    plain_token: str,
+    date_ref: str | None = None,
+) -> dict:
+    """Consulta GET https://<dominio>/api/v1/rahab (participantes + modalidad Presencial/Zoom)."""
+    data = _fetch_baruc_json(domain, plain_token, BARUC_ENDPOINT_PATH, date_ref=date_ref)
+    if not isinstance(data.get("assignments"), list):
+        raise BarucError("Formato de respuesta inesperado desde la API de participantes de Baruc.")
+    return data
+
+
+def fetch_baruc_program(
+    domain: str,
+    plain_token: str,
+    date_ref: str | None = None,
+) -> dict:
+    """Consulta GET https://<dominio>/api/v1/rahab/program (solo títulos, orden y minutos, sin nombres ni Zoom)."""
+    data = _fetch_baruc_json(domain, plain_token, BARUC_PROGRAM_ENDPOINT_PATH, date_ref=date_ref)
+    if not isinstance(data.get("parts"), list):
+        raise BarucError("Formato de respuesta inesperado desde la API de programa de Baruc.")
+    return data
+
+
+def build_assignments_from_baruc_program(program_data: dict) -> list[dict]:
+    """Construye la lista de asignaciones (título + minutos) a partir de /api/v1/rahab/program."""
+    if not isinstance(program_data, dict):
+        return []
+    raw_parts = [p for p in (program_data.get("parts") or []) if isinstance(p, dict)]
+    if not raw_parts:
+        return []
+    raw_parts.sort(key=lambda it: it.get("order") if isinstance(it.get("order"), int) else 999)
+
+    items = []
+    for part in raw_parts:
+        raw_title = str(part.get("title") or "Asignación").strip()
+        order = part.get("order")
+        if isinstance(order, int) and not isinstance(order, bool) and _extract_leading_order(raw_title) is None:
+            title = f"{order}. {raw_title}"
+        else:
+            title = raw_title
+        try:
+            duration = max(1, min(600, int(float(part.get("duration_minutes", 5)))))
+        except (ValueError, TypeError, OverflowError):
+            duration = 5
+        items.append({
+            "title": title,
+            "duration_mins": duration,
+            "baruc_start_time": str(part.get("start_time") or "").strip(),
+        })
+    return items
 
 
 def _normalize_text(text: str) -> str:
