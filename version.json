@@ -1,5 +1,5 @@
 {
-  "version": "2.3.3",
-  "notes": "Corrección de bugs en cronómetro, actualizador con rollback, scraper UTF-8 y seguridad en integración Baruc",
-  "sha256": "670d9e3cfe7e4df8f395181bef886ae08b96baa101b9992aba1fe9563f68e575"
+  "version": "2.4.0",
+  "notes": "Eliminada sincronización con jw.org; nueva API independiente de Programa Semanal de Baruc (3 APIs separadas con Windows DPAPI)",
+  "sha256": "e37311174fac8c07c13bc51a791e2aaf3d205378f624006ccda08f3657f67a92"
 }
